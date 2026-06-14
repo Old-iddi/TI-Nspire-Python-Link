@@ -92,6 +92,28 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+## Offline dependencies (optional)
+
+You can download the Python packages once and keep them in `offline/libraries/` as local libraries. This lets you create a fresh virtual environment at any time and install **exactly those saved versions**, without contacting PyPI.
+
+This is useful because `pip install -r requirements.txt` may pull **newer releases** over time. The application is tested against specific library versions; an unexpected upgrade can break compatibility. Keeping an offline copy of the versions that work guarantees you can still run the program later, even if upstream packages have changed.
+
+**Download the libraries** (requires internet, once):
+
+```bash
+pip download -r requirements.txt -d offline/libraries
+```
+
+See [`offline/README-OFFLINE.md`](offline/README-OFFLINE.md) for full maintenance instructions.
+
+**Run with offline install** (creates `.venv` if needed, installs from `offline/libraries/`, then starts the app):
+
+```bash
+./launch-offline-libraries.sh
+```
+
+The libraries in `offline/libraries/` are not stored in the Git repository (only the folder structure is). After cloning, download them locally or copy them from a backup.
+
 ## Linux USB Permissions
 
 On Linux, you need udev rules to access the calculator without root privileges. The file **must** be numbered below `70` (e.g. `69-ti-nspire-python-link.rules`) so it runs before systemd's `70-uaccess.rules`, which grants USB access to the logged-in user for PDA-tagged devices.
@@ -130,12 +152,18 @@ python main.py
 
 ```
 ti-nspire-python-link/
-├── main.py                 Entry point
+├── main.py                       Entry point
+├── launch-offline-libraries.sh   Offline venv setup and launch
+├── launch.sh                     Online venv setup and launch
+├── offline/
+│   ├── README-OFFLINE.md         Maintenance guide (English)
+│   ├── README-OFFLINE-it.md      Maintenance guide (Italian)
+│   └── libraries/                Local library cache (not in Git)
 ├── link/
-│   ├── gui.py              Tkinter GUI
-│   ├── usb_device.py       Device manager and high-level file API
-│   ├── protocol.py         USB protocol implementation
-│   └── debug_config.py     Debug logging setup (set DEBUG=1)
+│   ├── gui.py                    Tkinter GUI
+│   ├── usb_device.py             Device manager and high-level file API
+│   ├── protocol.py               USB protocol implementation
+│   └── debug_config.py           Debug logging setup (set DEBUG=1)
 └── requirements.txt
 ```
 

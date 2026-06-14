@@ -92,6 +92,28 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+## Dipendenze offline (opzionale)
+
+È possibile scaricare i pacchetti Python una volta sola e conservarli in `offline/libraries/` come librerie locali. In questo modo puoi ricreare l'ambiente virtuale quando serve e installare **sempre quelle versioni salvate**, senza contattare PyPI.
+
+È utile perché `pip install -r requirements.txt` può installare **versioni più recenti** nel tempo. L'applicazione è testata con versioni specifiche delle librerie; un aggiornamento imprevisto può rompere la compatibilità. Tenere una copia offline delle versioni che funzionano garantisce di poter eseguire il programma anche in futuro, anche se i pacchetti upstream sono cambiati.
+
+**Scarica le librerie** (serve internet, una volta):
+
+```bash
+pip download -r requirements.txt -d offline/libraries
+```
+
+Consulta [`offline/README-OFFLINE-it.md`](offline/README-OFFLINE-it.md) per le istruzioni complete di manutenzione.
+
+**Avvio con installazione offline** (crea `.venv` se manca, installa da `offline/libraries/`, poi avvia l'app):
+
+```bash
+./launch-offline-libraries.sh
+```
+
+Le librerie in `offline/libraries/` non sono nel repository Git (viene tracciata solo la struttura della cartella). Dopo il clone, scaricale in locale o copiale da un backup.
+
 ## Permessi USB su Linux
 
 Su Linux sono necessarie regole udev per accedere alla calcolatrice senza privilegi di root. Il nome del file **deve** iniziare con un numero minore di `70` (ad es. `69-ti-nspire-python-link.rules`) in modo che venga eseguito prima di `70-uaccess.rules` di systemd, che concede l'accesso USB all'utente connesso per i dispositivi contrassegnati come PDA.
@@ -130,12 +152,18 @@ python main.py
 
 ```
 ti-nspire-python-link/
-├── main.py                 Punto di ingresso
+├── main.py                       Punto di ingresso
+├── launch-offline-libraries.sh   Setup venv offline e avvio
+├── launch.sh                     Setup venv online e avvio
+├── offline/
+│   ├── README-OFFLINE.md         Guida in inglese
+│   ├── README-OFFLINE-it.md      Come scaricare e mantenere le librerie locali
+│   └── libraries/                Cache locale delle librerie (non in Git)
 ├── link/
-│   ├── gui.py              GUI Tkinter
-│   ├── usb_device.py       Gestione dispositivo e API file di alto livello
-│   ├── protocol.py         Implementazione del protocollo USB
-│   └── debug_config.py     Configurazione del logging di debug (imposta DEBUG=1)
+│   ├── gui.py                    GUI Tkinter
+│   ├── usb_device.py             Gestione dispositivo e API file di alto livello
+│   ├── protocol.py               Implementazione del protocollo USB
+│   └── debug_config.py           Configurazione del logging di debug (imposta DEBUG=1)
 └── requirements.txt
 ```
 

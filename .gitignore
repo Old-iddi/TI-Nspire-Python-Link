@@ -42,3 +42,8 @@ Thumbs.db
 no-git
 test
 
+
+# Offline libraries (folder kept via .gitkeep)
+offline/libraries/*
+!offline/libraries/.gitkeep
+
