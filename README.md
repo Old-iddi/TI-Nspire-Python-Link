@@ -1,3 +1,8 @@
+my commit made with AI:
+AI Changes
+- fixed protocol on TI Nspire CX II CAS 6.40.0.74
+- added screenshot function
+
 # TI-Nspire Python Link
 
 **TI-Nspire Python Link** is a free desktop application for managing files on **TI-Nspire** graphing calculators over USB. It provides a graphical file manager that lets you browse the calculator's storage, transfer files and folders to and from your computer, and inspect device information.
