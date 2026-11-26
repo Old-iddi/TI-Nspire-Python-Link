@@ -44,6 +44,15 @@ DOWNLOAD = "Scarica"
 RENAME = "Rinomina"
 DELETE = "Elimina"
 
+# Screenshot panel
+SCREENSHOT = "Schermata"
+TAKE_SCREENSHOT = "Cattura schermo"
+CAPTURING_SCREENSHOT = "Cattura in corso…"
+SAVE = "Salva"
+SAVE_SCREENSHOT = "Salva schermata"
+SCREENSHOT_FAILED = "Impossibile catturare lo schermo della calcolatrice: {msg}"
+SCREENSHOT_SAVE_FAILED = "Impossibile salvare la schermata: {msg}"
+
 # FileBrowser – context menu
 CTX_PRESS_ESC = "Premi ESC per chiudere"
 

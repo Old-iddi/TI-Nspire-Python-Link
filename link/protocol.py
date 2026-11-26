@@ -11,6 +11,8 @@ from enum import IntEnum
 import usb.core
 import usb.util
 
+from .screenshot import encode_png
+
 logger = logging.getLogger(__name__)  # The logger is created using the module's name
 
 # TI-Nspire USB IDs
@@ -22,6 +24,36 @@ PID_CX2 = 0xE022
 PACKET_MAGIC = 0x54FD
 HEADER_SIZE = 16  # 6 uint16_t (12 bytes) + 4 uint8_t (4 bytes) = 16 bytes
 
+# CX II wraps NavNet packets in NNSE frames. Wire format reference:
+# https://github.com/Vogtinator/libnspire/blob/master/src/cx2.cpp
+NNSE_HEADER = struct.Struct('>6B3H')
+NNSE_HOST = 0xFE
+NNSE_DEVICE = 0x01
+NNSE_BROADCAST = 0xFF
+NNSE_ACK = 0x80
+NNSE_ACK_REQUESTED = 0x01
+NNSE_MAX_FRAME = NNSE_HEADER.size + 1472
+NNSE_READ_SIZE = 1536  # Fits one maximum frame, rounded to a USB packet boundary.
+NNSE_USB_PADDING_BOUNDARY = 64
+
+
+class NNSEService(IntEnum):
+    ADDRESS = 0x01
+    TIME = 0x02
+    STREAM = 0x04
+    HANDSHAKE = 0x08
+
+
+def _nnse_checksum(frame: bytes) -> int:
+    """Return the one's-complement checksum of an NNSE frame."""
+    if len(frame) % 2:
+        frame += b'\0'
+    total = sum(word for (word,) in struct.iter_unpack('>H', frame))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return total ^ 0xFFFF
+
+
 # Address constants
 HOST_ADDR = 0x6400
 DEVICE_ADDR = 0x6401
@@ -31,7 +63,9 @@ HOST_SID_AFTER_INIT = 0x8000
 
 # Service IDs
 SERVICE_DEVICE_INFO = 0x4020
+SERVICE_SCREENSHOT = 0x4024
 SERVICE_DIRECTORY_LIST = 0x4060
+SCREENSHOT_HEADER = struct.Struct('>BI4xHHBB')
 
 # Directory commands
 DIR_CMD_BEGIN = 0x0D
@@ -174,7 +208,7 @@ class Packet:
         # Use fulldata (data + bigdatasize if bigdata)
         if self.bigdata:
             # fulldata = bigdatasize (4 bytes) + bigdata
-            data = struct.pack('<I', self.bigdatasize) + bytes(self.data[:self.bigdatasize])
+            data = struct.pack('>I', self.bigdatasize) + bytes(self.data[:self.bigdatasize])
         else:
             # fulldata = data
             data = bytes(self.data[:self.data_size])
@@ -217,8 +251,8 @@ class Packet:
             header_checksum_val)
         # Add data
         if self.bigdata:
-            # For bigdata, include bigdatasize (4 bytes, little-endian) before data
-            data = struct.pack('<I', self.bigdatasize) + bytes(self.data[:self.bigdatasize])
+            # Large NavNet packets carry a four-byte network-order length.
+            data = struct.pack('>I', self.bigdatasize) + bytes(self.data[:self.bigdatasize])
         else:
             data = bytes(self.data[:data_size])
         return header + data
@@ -243,10 +277,10 @@ class Packet:
         # (We'll validate after setting data)
         # Get data size - if data_size == 0xFF, it's bigdata
         if p.data_size == 0xFF:
-            # Bigdata: read bigdatasize (4 bytes, little-endian) after header
+            # Read the four-byte network-order length after the header.
             if len(data) < HEADER_SIZE + 4:
                 raise ProtocolError("Packet too short for bigdata size")
-            p.bigdatasize = struct.unpack('<I', data[HEADER_SIZE:HEADER_SIZE+4])[0]
+            p.bigdatasize = struct.unpack_from('>I', data, HEADER_SIZE)[0]
             p.bigdata = True
             data_size = p.bigdatasize
             data_offset = HEADER_SIZE + 4
@@ -257,16 +291,9 @@ class Packet:
             data_size = p.data_size
             data_offset = HEADER_SIZE
         
-        # Ensure data buffer is large enough
-        if len(p.data) < data_size:
-            p.data = bytearray(data_size)
-        
-        if len(data) >= data_offset + data_size:
-            p.data[:data_size] = data[data_offset:data_offset + data_size]
-        elif len(data) > data_offset:
-            # Partial data
-            partial_size = len(data) - data_offset
-            p.data[:partial_size] = data[data_offset:]
+        if len(data) < data_offset + data_size:
+            raise ProtocolError("Packet payload is incomplete")
+        p.data[:data_size] = data[data_offset:data_offset + data_size]
         
         # Validate checksums
         header_chksum = p.calculate_header_checksum()
@@ -291,7 +318,7 @@ class Handle:
         self.device = device
         self.handle: Optional[usb.core.Device] = None
         self._initialized = False
-        self.is_cx2 = False
+        self.is_cx2 = device.idProduct == PID_CX2
         self.host_addr = HOST_ADDR
         self.device_addr = DEVICE_ADDR
         self.host_sid = HOST_SID_INIT
@@ -303,6 +330,9 @@ class Handle:
         self._out_max_packet = 64
         # Data packets that arrived while waiting for an ACK (already ACKed)
         self._rx_queue: List[Packet] = []
+        self._nnse_seq = 0
+        self._nnse_buffer = bytearray()
+        self._nnse_short_read = False
         self._find_endpoints()
     
     def _find_endpoints(self):
@@ -372,7 +402,7 @@ class Handle:
             # Transfers that are an exact multiple of the endpoint max packet
             # size must be terminated with a zero-length packet, otherwise the
             # calculator's USB stack waits forever and drops the command.
-            if data and len(data) % self._out_max_packet == 0:
+            if not self.is_cx2 and data and len(data) % self._out_max_packet == 0:
                 self.handle.write(self.ENDPOINT_OUT, b'', self.TIMEOUT)
             return ret
         except usb.core.USBError as e:
@@ -397,6 +427,91 @@ class Handle:
                 raise ProtocolError("Operation timed out")
             raise ProtocolError(f"Read failed: {e}")
 
+    def _nnse_write(self, service: int, payload: bytes = b'', *, flags: int = 0,
+                    source: int = NNSE_HOST, destination: int = NNSE_DEVICE,
+                    seq: Optional[int] = None, misc: int = 0, reserved: int = 0):
+        length = NNSE_HEADER.size + len(payload)
+        if length > NNSE_MAX_FRAME:
+            raise ProtocolError(f"CX II frame too large: {length} bytes")
+        if seq is None:
+            seq = self._nnse_seq
+            self._nnse_seq = (seq + 1) & 0xFFFF
+        header = NNSE_HEADER.pack(misc, service, source, destination, reserved,
+                                  flags, length, seq, 0)
+        checksum = _nnse_checksum(header + payload)
+        frame = header[:-2] + struct.pack('>H', checksum) + payload
+        if self._bulk_write(frame) != length:
+            raise ProtocolError("Incomplete CX II USB write")
+
+    def _nnse_fill(self, length: int):
+        while len(self._nnse_buffer) < length:
+            data = self._bulk_read(NNSE_READ_SIZE)
+            self._nnse_buffer.extend(data)
+            self._nnse_short_read = len(data) < NNSE_READ_SIZE
+
+    def _nnse_read(self) -> Tuple[int, int, bytes]:
+        """Read one addressed frame and acknowledge it if requested."""
+        while True:
+            self._nnse_fill(NNSE_HEADER.size)
+            misc, service, source, destination, reserved, flags, length, seq, _ = (
+                NNSE_HEADER.unpack_from(self._nnse_buffer)
+            )
+            if not NNSE_HEADER.size <= length <= NNSE_MAX_FRAME:
+                self._nnse_buffer.clear()
+                raise ProtocolError(f"Invalid CX II frame length: {length}")
+            self._nnse_fill(length)
+            frame = bytes(self._nnse_buffer[:length])
+            consumed = length
+            # CX II can append one byte outside the frame when its length is
+            # a multiple of 64. Only consume it at the end of a USB transfer.
+            if (self._nnse_short_read and length % NNSE_USB_PADDING_BOUNDARY == 0
+                    and len(self._nnse_buffer) == length + 1):
+                consumed += 1
+            del self._nnse_buffer[:consumed]
+            if _nnse_checksum(frame) != 0:
+                raise ProtocolError("CX II frame checksum mismatch")
+            if destination not in (NNSE_HOST, NNSE_BROADCAST):
+                continue
+            if not service & NNSE_ACK and flags & NNSE_ACK_REQUESTED:
+                self._nnse_write(service | NNSE_ACK, flags=flags & ~NNSE_ACK_REQUESTED,
+                                 source=destination, destination=source, seq=seq,
+                                 misc=misc, reserved=reserved)
+            return service, seq, frame[NNSE_HEADER.size:]
+
+    def _nnse_control(self, service: int, payload: bytes) -> bool:
+        """Answer calculator control requests. Return True after time sync."""
+        if service == NNSEService.ADDRESS and len(payload) == 65 and payload[0] == 0:
+            # Some units ignore the first address assignment after reconnecting.
+            for _ in range(2):
+                self._nnse_write(service, b'\x80')
+        elif service == NNSEService.TIME and payload == b'\x00':
+            self._nnse_write(service, struct.pack('>BI16x', 0x80, int(time.time())))
+            return True
+        elif service == NNSEService.HANDSHAKE and payload == b'\x01':
+            self._nnse_write(service, b'\x81\x03')
+        return False
+
+    def _nnse_send_packet(self, data: bytes):
+        seq = self._nnse_seq
+        self._nnse_write(NNSEService.STREAM, data, flags=NNSE_ACK_REQUESTED)
+        while True:
+            service, response_seq, payload = self._nnse_read()
+            if service == (NNSEService.STREAM | NNSE_ACK) and response_seq == seq:
+                return
+            if service == NNSEService.STREAM:
+                self._rx_queue.append(Packet.from_bytes(payload))
+            else:
+                self._nnse_control(service, payload)
+
+    def _read_packet(self) -> Packet:
+        if not self.is_cx2:
+            return Packet.from_bytes(self._bulk_read(512))
+        while True:
+            service, _, payload = self._nnse_read()
+            if service == NNSEService.STREAM:
+                return Packet.from_bytes(payload)
+            self._nnse_control(service, payload)
+
     def _initialize(self):
         """Initialize communication with calculator"""
         if self._initialized:
@@ -405,9 +520,12 @@ class Handle:
         try:
             self._ensure_open()
             
-            self.is_cx2 = (self.device.idProduct == PID_CX2)
-            
-            if not self.is_cx2:
+            if self.is_cx2:
+                while True:
+                    service, _, payload = self._nnse_read()
+                    if self._nnse_control(service, payload):
+                        break
+            else:
                 # Wait for address request from device (sent after USB reset)
                 logger.debug("Waiting for address request from device...")
                 data = self._bulk_read(512)
@@ -425,17 +543,18 @@ class Handle:
             pkt.seq = self.seq if not self.is_cx2 else 0
             pkt.set_data(bytes([0x64, 0x01, 0xFF, 0x00]))
             
-            self._bulk_write(pkt.to_bytes())
+            if self.is_cx2:
+                self._nnse_send_packet(pkt.to_bytes())
+            else:
+                self._bulk_write(pkt.to_bytes())
             
             # Update host SID after init
             self.host_sid = HOST_SID_AFTER_INIT
             
             self._initialized = True
             logger.debug("Device initialized")
-        except (NoDeviceError, ProtocolError) as e:
-            # Reset initialization state on error
-            self._initialized = False
-            self.handle = None
+        except (NoDeviceError, ProtocolError):
+            self.close()
             raise
     
     def _make_ack(self, pkt: Packet, nack: bool = False) -> Packet:
@@ -457,10 +576,14 @@ class Handle:
         """
         if pkt.dst_sid == 0x40DE:  # Disconnection
             logger.debug("ACKing disconnection request")
-            self._bulk_write(self._make_ack(pkt).to_bytes())
+            ack = self._make_ack(pkt)
         else:
             logger.debug(f"NACKing spurious packet (dst_sid=0x{pkt.dst_sid:04x})")
-            self._bulk_write(self._make_ack(pkt, nack=True).to_bytes())
+            ack = self._make_ack(pkt, nack=True)
+        if self.is_cx2:
+            self._nnse_send_packet(ack.to_bytes())
+        else:
+            self._bulk_write(ack.to_bytes())
     
     def _packet_send(self, pkt: Packet, src_sid: Optional[int] = None) -> None:
         """Send a packet and wait for its ACK."""
@@ -474,10 +597,10 @@ class Handle:
         data = pkt.to_bytes()
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(f"TX {len(data)} seq={pkt.seq}: {data.hex()}")
-        self._bulk_write(data)
-        
         if self.is_cx2:
+            self._nnse_send_packet(data)
             return
+        self._bulk_write(data)
         
         # Wait for an ACK packet while also NACKing spurious packets.
         while True:
@@ -503,12 +626,11 @@ class Handle:
     def _packet_recv(self) -> Packet:
         """Receive (and ACK) a packet addressed to us."""
         self._ensure_open()
-        if self._rx_queue:
-            return self._rx_queue.pop(0)
         while True:
-            resp = Packet.from_bytes(self._bulk_read(512))
+            queued = bool(self._rx_queue)
+            resp = self._rx_queue.pop(0) if queued else self._read_packet()
             if resp.dst_sid == self.host_sid:
-                if not self.is_cx2:
+                if not self.is_cx2 and not queued:
                     self._bulk_write(self._make_ack(resp).to_bytes())
                 return resp
             self._handle_unknown(resp)
@@ -813,13 +935,50 @@ class Handle:
         finally:
             self._service_disconnect()
     
+    def capture_screenshot(self) -> bytes:
+        """Capture the current calculator screen and return a PNG."""
+        self._initialize()
+        if self.connected:
+            self._service_disconnect()
+        self._service_connect(SERVICE_SCREENSHOT)
+        try:
+            self._data_write(b'\x00')
+            header = self._data_read(SCREENSHOT_HEADER.size)
+            if len(header) != SCREENSHOT_HEADER.size or header[0] != 0x01:
+                raise ProtocolError(f"Invalid screenshot header: {header.hex(' ')}")
+            _, size, width, height, bpp, _ = SCREENSHOT_HEADER.unpack(header)
+            pixels = width * height
+            if bpp not in (4, 16):
+                raise ProtocolError(f"Unsupported screenshot pixel depth: {bpp}")
+            if not (0 < pixels <= 1024 * 1024) or pixels % 2:
+                raise ProtocolError(f"Invalid screenshot dimensions: {width}×{height}")
+            # Each RLE group encodes two pixels and can add at most one count byte.
+            if not 0 < size <= pixels * bpp // 8 + pixels // 2:
+                raise ProtocolError(f"Invalid screenshot data size: {size}")
+
+            compressed = bytearray()
+            while len(compressed) < size:
+                chunk = self._data_read(self.packet_max_datasize())
+                if len(chunk) < 2 or chunk[0] != 0x02:
+                    raise ProtocolError("Invalid screenshot data packet")
+                compressed.extend(chunk[1:])
+                if len(compressed) > size:
+                    raise ProtocolError("Screenshot data exceeds its declared size")
+        finally:
+            self._service_disconnect()
+
+        try:
+            return encode_png(width, height, bpp, compressed)
+        except ValueError as error:
+            raise ProtocolError(str(error)) from error
+
     @staticmethod
     def _parse_dir_entry(buffer: bytes) -> Optional[FileInfo]:
         """Parse a directory listing entry (format "hbswwb0").
 
         h (16-bit, ignored), b (8-bit, ignored), s (name), w (size), w (date), b (is_dir), 0
         """
-        if len(buffer) < 3 or buffer[0] == 0xFF:
+        if len(buffer) < 3 or buffer[0] != 0x10:
             return None
 
         ptr = 3  # skip 'h' (2 bytes) + 'b' (1 byte)
@@ -894,43 +1053,49 @@ class Handle:
     def list_dir(self, path: str) -> List[FileInfo]:
         """List directory contents"""
         self._prepare_filesystem_op()
-        
+
         try:
             self._service_connect(SERVICE_DIRECTORY_LIST)
-            
-            # Command 0x0D: Begin directory enumeration ("bs" format)
-            cmd = bytearray([DIR_CMD_BEGIN])
-            cmd.extend(self._encode_path_string(path))
-            
-            self._data_write(bytes(cmd))
-            
-            # Read response (2 bytes: status, code)
+
+            # DirEnumInit uses "bs0": the padded path includes its own
+            # terminator, followed by a separate zero byte.
+            self._data_write(bytes([DIR_CMD_BEGIN]) + self._encode_path_string(path) + b'\0')
             response = self._data_read(2)
-            if len(response) >= 2:
-                code = response[1] if len(response) > 1 else 0
-                if code == 0x0A:
-                    raise ProtocolError("Directory does not exist")
-                elif code == 0x0F:
-                    raise ProtocolError("Invalid path")
-            
+            if response == b'\xff\x0a':
+                raise ProtocolError(f"Directory does not exist: {path}")
+            if response == b'\xff\x0f':
+                raise ProtocolError(f"Invalid directory path: {path}")
+            if response != b'\xff\x00':
+                status = response.hex(' ').upper() or 'empty reply'
+                raise ProtocolError(f"Cannot start listing {path} ({status})")
+
             entries = []
+            completed = False
             try:
                 while True:
                     self._data_write(bytes([DIR_CMD_ENUM]))
-                    buffer = self._data_read(254)
-                    
-                    if len(buffer) == 0 or buffer[0] == 0xFF:
+                    buffer = self._data_read(self.packet_max_datasize())
+                    if buffer == b'\xff\x11':
+                        completed = True
                         break
 
                     entry = self._parse_dir_entry(buffer)
                     if entry is None:
-                        break
+                        status = buffer[:3].hex(' ').upper() or 'empty reply'
+                        raise ProtocolError(f"Cannot read directory entry for {path} ({status})")
                     entries.append(entry)
             finally:
-                # End enumeration: without this the firmware keeps the directory
-                # locked and later operations on it fail with 0xFF0E.
-                self._data_write(bytes([DIR_CMD_END]))
-                self._data_read(2)
+                # Always release the enumeration, even if reading an entry failed.
+                try:
+                    self._data_write(bytes([DIR_CMD_END]))
+                    response = self._data_read(2)
+                    if response != b'\xff\x00':
+                        status = response.hex(' ').upper() or 'empty reply'
+                        raise ProtocolError(f"Cannot finish listing {path} ({status})")
+                except (NoDeviceError, ProtocolError) as error:
+                    if completed:
+                        raise
+                    logger.debug("Could not end directory listing for %r: %s", path, error)
 
             return entries
         finally:
@@ -1333,7 +1498,13 @@ class Handle:
             self.handle = None
             self._initialized = False
             self.connected = False
+            self.host_sid = HOST_SID_INIT
+            self.device_sid = DEVICE_SID_INIT
+            self.seq = 1
             self._rx_queue.clear()
+            self._nnse_seq = 0
+            self._nnse_buffer.clear()
+            self._nnse_short_read = False
         except:
             pass
 

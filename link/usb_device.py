@@ -141,6 +141,16 @@ class NspireDevice:
             pass
         return "TI-Nspire"
     
+    def capture_screenshot(self) -> bytes:
+        """Return the connected calculator's screen as a PNG."""
+        if not self.is_open or not self.handle:
+            if not self.open():
+                raise NspireError("Device not open")
+        with self._lock:
+            if not self.handle:
+                raise NspireError("Device not open")
+            return self.handle.capture_screenshot()
+
     def list_dir(self, path: str) -> List[Dict]:
         """List directory contents"""
         if not self.is_open or not self.handle:

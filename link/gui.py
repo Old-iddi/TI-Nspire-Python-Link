@@ -1963,6 +1963,83 @@ class CalculatorInfo:
 
 
 # ---------------------------------------------------------------------------
+# ScreenshotPanel
+# ---------------------------------------------------------------------------
+
+class ScreenshotPanel:
+    """Show the current screenshot and save the original capture on demand."""
+
+    def __init__(self, parent, device: NspireDevice):
+        self.device = device
+        self._png: Optional[bytes] = None
+        self._photo: Optional[tk.PhotoImage] = None
+        self.frame = ttk.LabelFrame(parent, text=_t('SCREENSHOT'))
+        self._window = self.frame.winfo_toplevel()
+
+        actions = ttk.Frame(self.frame)
+        actions.pack(padx=5, pady=5)
+        self.capture_btn = ttk.Button(actions, text=_t('TAKE_SCREENSHOT'), command=self.capture)
+        self.capture_btn.pack(side=tk.LEFT, padx=2)
+        self.save_btn = ttk.Button(actions, text=_t('SAVE'), command=self.save, state=tk.DISABLED)
+        self.save_btn.pack(side=tk.LEFT, padx=2)
+
+        self.preview = ttk.Label(self.frame, anchor=tk.CENTER)
+
+    def capture(self):
+        if not self.device.is_open:
+            messagebox.showerror(_t('ERROR'), _t('DEVICE_NOT_CONNECTED_MSG'), parent=self.frame)
+            return
+
+        self.capture_btn.configure(text=_t('CAPTURING_SCREENSHOT'), state=tk.DISABLED)
+
+        def capture_in_background():
+            try:
+                png, error = self.device.capture_screenshot(), None
+            except Exception as exc:
+                png, error = None, str(exc)
+            try:
+                self._window.after(0, self._show_capture, png, error)
+            except (tk.TclError, RuntimeError):
+                # The application may close while the USB read is in progress.
+                pass
+
+        threading.Thread(target=capture_in_background, daemon=True).start()
+
+    def _show_capture(self, png: Optional[bytes], error: Optional[str]):
+        if not self.frame.winfo_exists():
+            return
+        self.capture_btn.configure(text=_t('TAKE_SCREENSHOT'), state=tk.NORMAL)
+        if error is None:
+            try:
+                photo = tk.PhotoImage(master=self.frame, data=png, format='png')
+                self.preview.configure(image=photo)
+                self.preview.pack(padx=5, pady=(0, 5))
+                self._photo = photo
+                self._png = png
+                self.save_btn.configure(state=tk.NORMAL)
+                return
+            except tk.TclError as exc:
+                error = str(exc)
+        messagebox.showerror(_t('ERROR'), _t('SCREENSHOT_FAILED', msg=error), parent=self.frame)
+
+    def save(self):
+        png = self._png
+        if png is None:
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.frame, title=_t('SAVE_SCREENSHOT'), initialfile='TI-Nspire.png',
+            defaultextension='.png', filetypes=[('PNG', '*.png')],
+        )
+        if path:
+            try:
+                with open(path, 'wb') as output:
+                    output.write(png)
+            except OSError as exc:
+                messagebox.showerror(_t('ERROR'), _t('SCREENSHOT_SAVE_FAILED', msg=str(exc)),
+                                     parent=self.frame)
+
+
+# ---------------------------------------------------------------------------
 # MainWindow
 # ---------------------------------------------------------------------------
 
@@ -1999,7 +2076,8 @@ class MainWindow:
         main_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
 
         # Left panel
-        left_panel = ttk.Frame(main_frame, width=300)
+        # Leave room for the native 320px screenshot and the panel padding.
+        left_panel = ttk.Frame(main_frame, width=350)
         left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=5)
         left_panel.pack_propagate(False)
 
@@ -2128,7 +2206,9 @@ class MainWindow:
             return
         self.calc_info = CalculatorInfo(
             self.calc_info_frame, self.device_manager, self.current_device)
-        self.calc_info.frame.pack(fill=tk.BOTH, expand=True)
+        self.calc_info.frame.pack(fill=tk.X)
+        self.screenshot_panel = ScreenshotPanel(self.calc_info_frame, self.current_device)
+        self.screenshot_panel.frame.pack(fill=tk.X, pady=(10, 0))
         self.file_browser = FileBrowser(
             self.file_browser_frame, self.device_manager, self.current_device,
             on_storage_change=self.calc_info.refresh)
