@@ -8,12 +8,15 @@ import threading
 import time
 from typing import Callable, Optional, List, Dict, Tuple
 
-from .usb_device import (DeviceManager, DeviceInfo, NspireDevice, NoDeviceError,
+from .usb_device import (PID_CX2, DeviceManager, DeviceInfo, NspireDevice, NoDeviceError,
                          ProtocolTimeoutError, WriteRejectedError, check_local_name,
                          is_protected_file)
 from .languages import i18n
 from . import clipboard
 from .live_view import LiveView
+from . import keys as nspire_keys
+from . import keypads as nspire_keypads
+from .remote import KeySender
 from .recorder import FfmpegMissing, Recorder, RecorderError, ffmpeg_path, list_microphones
 from .screenshot import IMAGE_EXTENSIONS, Screen, has_jpeg_support
 from .settings import MIC_VOLUME_MAX_DB, MIC_VOLUME_MIN_DB, Settings
@@ -2705,13 +2708,463 @@ def check_screenshot_folder(folder: str, parent) -> bool:
     return True
 
 
+class KeypadView:
+    """Draw a calculator keypad (link/keypads.py) on a canvas.
+
+    Flat shapes and colours only: a schematic copy of the layout and
+    labels, not a picture of the real keypad.
+    """
+
+    def __init__(self, parent, on_press):
+        self.on_press = on_press
+        self.canvas = tk.Canvas(parent, highlightthickness=0, bd=0, takefocus=0)
+        self.keypad: Optional['nspire_keypads.Keypad'] = None
+        self._fill: Dict[str, Tuple[int, str]] = {}   # key id → (shape item, colour)
+        self._outline: Dict[str, int] = {}
+
+    # -- drawing -----------------------------------------------------------------
+
+    def _colour(self, role: str) -> str:
+        theme = self.keypad.theme
+        return theme.get(role) or theme.get('key')
+
+    def _text_colour(self, style: str) -> str:
+        theme = self.keypad.theme
+        return theme.get(f'{style}_text') or theme.get('key_text')
+
+    def _rounded(self, x, y, w, h, r, **kw):
+        r = max(1, min(r, w / 2, h / 2))
+        points = [x + r, y, x + w - r, y, x + w, y, x + w, y + r, x + w, y + h - r,
+                  x + w, y + h, x + w - r, y + h, x + r, y + h, x, y + h, x, y + h - r,
+                  x, y + r, x, y]
+        return self.canvas.create_polygon(points, smooth=True, **kw)
+
+    def show(self, keypad: 'nspire_keypads.Keypad'):
+        c = self.canvas
+        c.delete('all')
+        self._fill.clear()
+        self._outline.clear()
+        self.keypad = keypad
+        c.config(width=keypad.width, height=keypad.height, bg=keypad.theme['body'])
+        for d in keypad.decorations:
+            colour = self._colour(d.style)
+            if d.shape == 'oval':
+                c.create_oval(d.x, d.y, d.x + d.w, d.y + d.h, fill=colour, outline='')
+            elif d.shape == 'round':
+                self._rounded(d.x, d.y, d.w, d.h, 26, fill=colour, outline='')
+            else:
+                c.create_rectangle(d.x, d.y, d.x + d.w, d.y + d.h, fill=colour, outline='')
+        for note in keypad.notes:
+            c.create_text(note.x, note.y, text=note.text, fill=self._colour(note.style),
+                          font=('TkDefaultFont', 9))
+        for key in keypad.keys:
+            self._draw_key(key)
+
+    def _draw_key(self, key: 'nspire_keypads.Key'):
+        c = self.canvas
+        tag = f'key:{key.id}'
+        x, y, w, h = key.x, key.y, key.w, key.h
+        line = self.keypad.theme['line']
+        if key.shape in ('up', 'down', 'left', 'right'):
+            # Arrow of the touchpad: an invisible hit area with a triangle
+            fill = self._colour('pad')
+            item = c.create_rectangle(x, y, x + w, y + h, fill=fill, outline='', tags=tag)
+            cx, cy = x + w / 2, y + h / 2
+            a = min(w, h) / 3
+            points = {'up': [cx - a, cy + a / 2, cx + a, cy + a / 2, cx, cy - a / 2 - 2],
+                      'down': [cx - a, cy - a / 2, cx + a, cy - a / 2, cx, cy + a / 2 + 2],
+                      'left': [cx + a / 2, cy - a, cx + a / 2, cy + a, cx - a / 2 - 2, cy],
+                      'right': [cx - a / 2, cy - a, cx - a / 2, cy + a, cx + a / 2 + 2, cy]}
+            c.create_polygon(points[key.shape], fill=self._colour('pad_text'), tags=tag)
+            self._fill[key.id] = (item, fill)
+        else:
+            fill = self._colour(key.style)
+            if key.shape == 'circle':
+                item = c.create_oval(x, y, x + w, y + h, fill=fill, outline=line, tags=tag)
+            elif key.shape == 'oct':
+                points = [v for point in key.polygon() for v in point]
+                item = c.create_polygon(points, fill=fill, outline=line, tags=tag)
+            else:
+                radius = h / 2 if key.shape == 'round' else 6
+                item = self._rounded(x, y, w, h, radius, fill=fill, outline=line, tags=tag)
+            self._fill[key.id] = (item, fill)
+            text = self._text_colour(key.style)
+            big = 12 if h >= 40 else 11 if w >= 40 else 10
+            if key.sub and key.sub_inside:
+                c.create_text(x + w / 2, y + h * 0.3, text=key.sub, tags=tag,
+                              fill=self._colour('sub'), font=('TkDefaultFont', 8))
+                c.create_text(x + w / 2, y + h * 0.68, text=key.label, fill=text, tags=tag,
+                              font=('TkDefaultFont', big, 'bold'))
+            else:
+                c.create_text(x + w / 2, y + h / 2, text=key.label, fill=text, tags=tag,
+                              font=('TkDefaultFont', big, 'bold'))
+        if key.sub and not key.sub_inside:
+            role = 'sub_top' if y < 172 else 'sub'
+            c.create_text(x + w / 2, y - 8, text=key.sub, fill=self._colour(role),
+                          font=('TkDefaultFont', 8, 'bold'))
+        self._outline[key.id] = c.create_rectangle(x - 2, y - 2, x + w + 2, y + h + 2,
+                                                   outline='', width=3, tags=tag)
+        c.tag_bind(tag, '<Button-1>', lambda e, k=key: self.on_press(k))
+        c.tag_bind(tag, '<Enter>', lambda e: c.config(cursor='hand2'))
+        c.tag_bind(tag, '<Leave>', lambda e: c.config(cursor=''))
+
+    # -- feedback ------------------------------------------------------------------
+
+    def flash(self, key_id: str):
+        """Show a key as pressed for a moment."""
+        item, fill = self._fill.get(key_id, (None, None))
+        if item is None:
+            return
+        self.canvas.itemconfig(item, fill=self.keypad.theme['pressed'])
+        self.canvas.after(140, lambda: self._restore(item, fill))
+
+    def _restore(self, item, fill):
+        try:
+            self.canvas.itemconfig(item, fill=fill)
+        except tk.TclError:
+            pass
+
+    def set_active(self, states: Dict[str, bool]):
+        """Outline the modifier keys that are on (ctrl, shift)."""
+        if self.keypad is None:
+            return
+        for key in self.keypad.keys:
+            if key.action in (nspire_keypads.CTRL, nspire_keypads.SHIFT):
+                on = states.get(key.action, False)
+                self.canvas.itemconfig(self._outline[key.id],
+                                       outline=self.keypad.theme['active'] if on else '')
+
+
+class RemoteControlWindow:
+    """Remote control: live screen plus a virtual keypad.
+
+    Keys clicked on the keypad or typed on the computer keyboard are
+    pressed on the calculator (USB service 0x4042).  The calculator only
+    knows keys, not positions: clicking the screen image cannot touch a
+    point of the calculator screen.
+    """
+
+    SCALE = 2          # the 320×240 screen shown at 640×480
+    POLL_MS = 100
+
+    def __init__(self, parent, session: 'ScreenSession', info_provider=None,
+                 controls: Optional['ScreenshotPanel'] = None):
+        self.session = session
+        self.controls = controls   # the main window's screenshot/recording logic
+        self._photo: Optional[tk.PhotoImage] = None
+        self._shown_frame = None
+        self._destroyed = False
+        self.shift = False
+        self.ctrl = False
+        self.caps = False
+        self.model = ''
+        self.sender = KeySender(self._send)
+        self.started_live = False
+
+        self.win = tk.Toplevel(parent)
+        # Hidden until built and placed: shown at once at its final size
+        self.win.withdraw()
+        self.win.title(_t('REMOTE_TITLE'))
+        self.win.resizable(False, False)
+        self.win.bind('<Destroy>', self._on_destroy, add='+')
+        self.win.bind('<KeyPress>', self._on_key)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+
+        body = ttk.Frame(self.win, padding=8)
+        body.pack(fill=tk.BOTH, expand=True)
+        left = ttk.Frame(body)
+        left.pack(side=tk.LEFT, anchor=tk.N)
+        # A box of the screen size in pixels (the width and height of a Label
+        # with text count characters and lines, not pixels)
+        screen_box = tk.Frame(left, width=320 * self.SCALE, height=240 * self.SCALE,
+                              bg='#202020')
+        screen_box.pack_propagate(False)
+        screen_box.pack()
+        self.screen = tk.Label(screen_box, bg='#202020', fg='#dddddd', borderwidth=0,
+                               text=_t('REMOTE_WAITING'), takefocus=0)
+        self.screen.pack(fill=tk.BOTH, expand=True)
+        # The calculator has no pointer position: a click only gives focus
+        self.screen.bind('<Button-1>', lambda e: self.win.focus_set())
+        # Same screenshot and recording buttons as the main window
+        buttons = ttk.Frame(left)
+        buttons.pack(anchor=tk.W, pady=(6, 0))
+        self.capture_btn = ttk.Button(buttons, text=_t('TAKE_SCREENSHOT'), takefocus=0,
+                                      command=self.capture)
+        self.capture_btn.pack(side=tk.LEFT)
+        self.save_btn = ttk.Button(buttons, text=_t('SAVE'), takefocus=0,
+                                   command=self.save)
+        self.save_btn.pack(side=tk.LEFT, padx=(4, 0))
+        self.record_btn = ttk.Button(buttons, text=_t('RECORD_START'), takefocus=0,
+                                     command=self.toggle_recording)
+        self.record_btn.pack(side=tk.LEFT, padx=(4, 0))
+        self.options_btn = ttk.Button(buttons, text=_t('SCREEN_OPTIONS'), takefocus=0,
+                                      command=self.open_options)
+        self.options_btn.pack(side=tk.LEFT, padx=(4, 0))
+        self.record_status = ttk.Label(buttons, text='', foreground='#b00000')
+        self.record_status.pack(side=tk.LEFT, padx=(8, 0))
+        if controls is None:
+            for button in (self.capture_btn, self.record_btn, self.save_btn,
+                           self.options_btn):
+                button.config(state=tk.DISABLED)
+        ttk.Label(left, text=_t('REMOTE_HINT'), wraplength=320 * self.SCALE,
+                  justify=tk.LEFT).pack(anchor=tk.W, pady=(6, 0))
+        self.status = ttk.Label(left, text='', wraplength=320 * self.SCALE,
+                                justify=tk.LEFT, foreground='#1a4d8f')
+        self.status.pack(anchor=tk.W, pady=(2, 0))
+
+        right = ttk.Frame(body)
+        right.pack(side=tk.LEFT, anchor=tk.N, padx=(10, 0))
+        chooser = ttk.Frame(right)
+        chooser.pack(anchor=tk.W, pady=(0, 4))
+        ttk.Label(chooser, text=_t('REMOTE_KEYPAD')).pack(side=tk.LEFT)
+        self._model_ids = list(nspire_keypads.KEYPADS)
+        self.model_combo = ttk.Combobox(
+            chooser, state='readonly', width=24,
+            values=[nspire_keypads.KEYPAD_NAMES[m] for m in self._model_ids])
+        self.model_combo.pack(side=tk.LEFT, padx=4)
+        self.model_combo.bind('<<ComboboxSelected>>', self._on_model_selected)
+        self.model_combo.bind('<KeyPress>', lambda e: None)  # keep its own keys
+        self.keypad_view = KeypadView(right, self.press_key)
+        self.keypad_view.canvas.pack(anchor=tk.W)
+        self.set_model(nspire_keypads.detect_model(*self._model_info(info_provider)))
+
+        if not session.live_running:
+            if session.device is not None and session.device.is_open:
+                session.start_live()
+                self.started_live = True
+            else:
+                self._set_status(_t('REMOTE_NOT_CONNECTED'), error=True)
+        self._place(parent)
+        self.win.deiconify()
+        self.win.focus_force()
+        self._poll()
+
+    def _place(self, parent):
+        """Put the window over the main window, inside the screen."""
+        win = self.win
+        win.update_idletasks()
+        width, height = win.winfo_reqwidth(), win.winfo_reqheight()
+        main = parent.winfo_toplevel()
+        x = main.winfo_rootx() + (main.winfo_width() - width) // 2
+        y = main.winfo_rooty() + (main.winfo_height() - height) // 3
+        x = max(0, min(x, win.winfo_screenwidth() - width))
+        y = max(0, min(y, win.winfo_screenheight() - height - 40))
+        win.geometry(f'+{x}+{y}')
+
+    # -- keypad -----------------------------------------------------------------
+
+    def _model_info(self, info_provider):
+        """(calculator info, is CX II) of the device in use, without USB I/O."""
+        info = None
+        if info_provider is not None:
+            try:
+                info = info_provider()
+            except Exception:
+                info = None
+        device = self.session.device
+        usb_dev = getattr(device, 'device', None)
+        is_cx_ii = getattr(usb_dev, 'idProduct', None) == PID_CX2
+        return info, is_cx_ii
+
+    def set_model(self, model_id: str):
+        """Show the keypad of a calculator model."""
+        self.model = model_id
+        self.keypad = nspire_keypads.keypad(model_id)
+        self.model_combo.current(self._model_ids.index(model_id))
+        self.keypad_view.show(self.keypad)
+        self._update_modifiers()
+
+    def _on_model_selected(self, event=None):
+        self.set_model(self._model_ids[self.model_combo.current()])
+        self.win.focus_set()
+
+    def _update_modifiers(self):
+        self.keypad_view.set_active({
+            'ctrl': self.ctrl, 'shift': self.shift or self.caps})
+        mods = [name for name, on in (('ctrl', self.ctrl), ('shift', self.shift),
+                                      ('CAPS', self.caps)) if on]
+        if mods:
+            self._set_status(_t('REMOTE_MODIFIERS', mods=' + '.join(mods)))
+
+    def press(self, key_id: str):
+        """Press a key of the keypad shown, by its id (see link/keypads.py)."""
+        self.press_key(self.keypad.key(key_id))
+
+    def press_key(self, key: 'nspire_keypads.Key'):
+        """A key of the drawn keypad: modifiers toggle, other keys are pressed."""
+        K = nspire_keypads
+        if key.action == K.SHIFT:
+            if self.ctrl:                     # ctrl + shift = CAPS
+                self.caps = not self.caps
+                self.ctrl = False
+                if not self.caps:
+                    self._set_status('')
+            else:
+                self.shift = not self.shift
+            self._update_modifiers()
+            return
+        if key.action == K.CTRL:
+            self.ctrl = not self.ctrl
+            self._update_modifiers()
+            return
+        label = key.sub if self.ctrl and key.sub else key.label
+        if self.ctrl:
+            action, shift = key.ctrl, False
+            label = 'ctrl ' + (key.sub or key.label)
+        else:
+            action = key.action
+            letter = isinstance(action, str) and len(action) == 1 and action.isalpha()
+            shift = self.shift or (self.caps and letter)
+        self.ctrl = self.shift = False
+        self._update_modifiers()
+        if action == K.OFF:
+            self._set_status(_t('REMOTE_OFF_BLOCKED'), error=True)
+            return
+        names = action if isinstance(action, tuple) else (action,)
+        codes = [nspire_keys.key_code(n, shift=shift) if len(names) == 1
+                 else nspire_keys.sendable(n) for n in names if n]
+        if not names[0] or None in codes or not codes:
+            self._set_status(_t('REMOTE_NO_CODE', name=label), error=True)
+            return
+        self.keypad_view.flash(key.id)
+        for code in codes:
+            self._queue(code, label)
+
+    def _on_key(self, event):
+        """A key of the computer keyboard."""
+        if event.keysym in ('Shift_L', 'Shift_R', 'Control_L', 'Control_R', 'Alt_L',
+                            'Alt_R', 'Caps_Lock', 'Super_L', 'Super_R', 'ISO_Level3_Shift'):
+            return 'break'
+        shift = bool(event.state & 0x1) or self.shift
+        ctrl = bool(event.state & 0x4) or self.ctrl
+        code = nspire_keys.keyboard_code(event.keysym, event.char, shift=shift, ctrl=ctrl)
+        typed = event.char if event.char and event.char.isprintable() else ''
+        if code is None:
+            if typed:  # other keys (F1, Page Up...) are ignored silently
+                self._set_status(_t('REMOTE_NO_SUCH_KEY', name=typed), error=True)
+            return 'break'
+        self.shift = self.ctrl = False
+        self._update_modifiers()
+        self._queue(code, typed or event.keysym)
+        return 'break'
+
+    def _queue(self, code: int, label: str):
+        device = self.session.device
+        if device is None or not device.is_open:
+            self._set_status(_t('REMOTE_NOT_CONNECTED'), error=True)
+            return
+        self.sender.press(code)
+        self._set_status(_t('REMOTE_PRESSED', name=label))
+
+    def _send(self, code: int):
+        """Worker thread: press the key on the device in use."""
+        device = self.session.device
+        if device is None:
+            raise NoDeviceError(_t('REMOTE_NOT_CONNECTED'))
+        device.send_key(code)
+
+    # -- screenshot and recording ---------------------------------------------------
+
+    def capture(self):
+        if self.controls is not None:
+            self.controls.capture(parent=self.win)
+            self._update_buttons()
+        self.win.focus_set()
+
+    def toggle_recording(self):
+        if self.controls is not None:
+            self.controls.toggle_recording(parent=self.win)
+            self._update_buttons()
+        self.win.focus_set()
+
+    def save(self):
+        if self.controls is not None:
+            self.controls.save(parent=self.win)
+        self.win.focus_set()
+
+    def open_options(self):
+        if self.controls is not None:
+            self.controls.open_options(parent=self.win)
+        try:
+            self.win.focus_set()
+        except tk.TclError:
+            pass
+
+    def _update_buttons(self):
+        controls, session = self.controls, self.session
+        if controls is None:
+            return
+        capturing = controls.capturing
+        self.capture_btn.config(
+            text=_t('CAPTURING_SCREENSHOT') if capturing else _t('TAKE_SCREENSHOT'),
+            state=tk.DISABLED if capturing else tk.NORMAL)
+        self.save_btn.config(state=tk.NORMAL if session.last_screen is not None
+                             else tk.DISABLED)
+        self.record_btn.config(
+            text=_t('RECORD_STOP') if session.recording else _t('RECORD_START'),
+            state=tk.DISABLED if session.busy else tk.NORMAL)
+        if session.recording and session.recorder is not None:
+            elapsed = int(session.recorder.elapsed)
+            self.record_status.config(text=f"● REC {elapsed // 60:02d}:{elapsed % 60:02d}")
+        else:
+            self.record_status.config(text='')
+
+    # -- display ---------------------------------------------------------------
+
+    def _set_status(self, text: str, error: bool = False):
+        self.status.config(text=text, foreground='#b00000' if error else '#1a4d8f')
+
+    def _poll(self):
+        if self._destroyed:
+            return
+        try:
+            live = self.session.live
+            if live is not None:
+                frame_id, screen = live.latest()
+                if screen is not None and frame_id != self._shown_frame:
+                    self._shown_frame = frame_id
+                    photo = tk.PhotoImage(master=self.win, data=screen.to_ppm(), format='ppm')
+                    if self.SCALE != 1:
+                        photo = photo.zoom(self.SCALE)
+                    self.screen.config(image=photo, text='')
+                    self._photo = photo
+                if live.error and not live.running:
+                    self._set_status(_t('LIVE_STOPPED', msg=live.error), error=True)
+            for error in self.sender.take_errors():
+                self._set_status(_t('REMOTE_KEY_FAILED', msg=error), error=True)
+            self._update_buttons()
+            self.win.after(self.POLL_MS, self._poll)
+        except tk.TclError:
+            self._destroyed = True
+
+    # -- closing ------------------------------------------------------------------
+
+    def close(self):
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+    def _on_destroy(self, event):
+        if event.widget is not self.win:
+            return
+        self._destroyed = True
+        self._photo = None  # released in the Tk thread (see the top of this module)
+        self.sender.stop(timeout=0)
+        session = self.session
+        if self.started_live and not session.recording and session.live_running:
+            # Stopping waits for the frame in transfer: not in the Tk thread
+            threading.Thread(target=session.stop_live, daemon=True).start()
+
+
 class ScreenshotPanel:
     """Screenshot, live view and recording controls with a preview."""
 
     POLL_MS = 100
 
-    def __init__(self, parent, session: ScreenSession):
+    def __init__(self, parent, session: ScreenSession, info_provider=None):
         self.session = session
+        self.info_provider = info_provider   # calculator info, for the remote keypad
         self.device = session.device
         self._photo: Optional[tk.PhotoImage] = None
         self._shown_frame = None
@@ -2735,6 +3188,12 @@ class ScreenshotPanel:
         self.live_btn.pack(side=tk.LEFT, padx=2)
         self.record_btn = ttk.Button(row2, text=_t('RECORD_START'), command=self.toggle_recording)
         self.record_btn.pack(side=tk.LEFT, padx=2)
+        self.remote_btn = ttk.Button(row2, text=_t('REMOTE_CONTROL'), command=self.open_remote)
+        self.remote_btn.pack(side=tk.LEFT, padx=2)
+        self.remote: Optional[RemoteControlWindow] = None
+        # Window the dialogs of a capture or recording belong to: the remote
+        # control window when its buttons were used, else this panel
+        self.dialog_parent = None
 
         self.status_label = ttk.Label(self.frame, text="", font=('TkDefaultFont', 9),
                                       wraplength=320, justify=tk.CENTER)
@@ -2821,7 +3280,23 @@ class ScreenshotPanel:
 
     # -- screenshots ----------------------------------------------------------------
 
-    def capture(self):
+    @property
+    def _parent(self):
+        parent = self.dialog_parent
+        try:
+            if parent is not None and parent.winfo_exists():
+                return parent
+        except tk.TclError:
+            pass
+        return self.frame
+
+    @property
+    def capturing(self) -> bool:
+        return self._capturing
+
+    def capture(self, parent=None):
+        """Take a screenshot; dialogs open over parent (default: this panel)."""
+        self.dialog_parent = parent
         session = self.session
         if session.live_running:
             screen = session.latest_frame()
@@ -2829,7 +3304,7 @@ class ScreenshotPanel:
                 self._after_capture(screen)
                 return
         if not self.device or not self.device.is_open:
-            messagebox.showerror(_t('ERROR'), _t('DEVICE_NOT_CONNECTED_MSG'), parent=self.frame)
+            messagebox.showerror(_t('ERROR'), _t('DEVICE_NOT_CONNECTED_MSG'), parent=self._parent)
             return
 
         self._capturing = True
@@ -2856,7 +3331,7 @@ class ScreenshotPanel:
             self._update_controls()
             if 'error' in result:
                 messagebox.showerror(_t('ERROR'), _t('SCREENSHOT_FAILED', msg=result['error']),
-                                     parent=self.frame)
+                                     parent=self._parent)
             else:
                 self._after_capture(result['screen'])
 
@@ -2871,7 +3346,7 @@ class ScreenshotPanel:
             self._show_screen(screen)
         except tk.TclError as exc:
             messagebox.showerror(_t('ERROR'), _t('SCREENSHOT_FAILED', msg=str(exc)),
-                                 parent=self.frame)
+                                 parent=self._parent)
             return
         self._update_controls()
 
@@ -2883,10 +3358,10 @@ class ScreenshotPanel:
             except clipboard.ClipboardToolMissing as exc:
                 messagebox.showwarning(_t('WARNING'), _t('CLIPBOARD_TOOL_MISSING',
                                                          tool=exc.tool, command=exc.command),
-                                       parent=self.frame)
+                                       parent=self._parent)
             except clipboard.ClipboardError as exc:
                 messagebox.showerror(_t('ERROR'), _t('CLIPBOARD_FAILED', msg=str(exc)),
-                                     parent=self.frame)
+                                     parent=self._parent)
         saved_name = None
         if settings.get('quick_save'):
             saved_name = self.quick_save(screen)
@@ -2906,7 +3381,7 @@ class ScreenshotPanel:
                                  settings.get('png_compression'))
         except (RuntimeError, ValueError) as exc:
             messagebox.showerror(_t('ERROR'), _t('SCREENSHOT_SAVE_FAILED', msg=str(exc)),
-                                 parent=self.frame)
+                                 parent=self._parent)
             return None
 
     def quick_save(self, screen: Screen) -> Optional[str]:
@@ -2915,10 +3390,10 @@ class ScreenshotPanel:
         try:
             name = clean_file_name(settings.get('quick_save_name'))
         except ValueError as exc:
-            messagebox.showerror(_t('ERROR'), str(exc), parent=self.frame)
+            messagebox.showerror(_t('ERROR'), str(exc), parent=self._parent)
             return None
         folder = os.path.expanduser(settings.get('quick_save_folder').strip())
-        if not check_screenshot_folder(folder, self.frame):
+        if not check_screenshot_folder(folder, self._parent):
             return None
         image_format = settings.get('image_format')
         ext = IMAGE_EXTENSIONS[image_format]
@@ -2926,7 +3401,7 @@ class ScreenshotPanel:
         if os.path.exists(os.path.join(folder, file_name)):
             alternative = free_file_name(folder, name, ext)
             choice = choice_dialog.ask(
-                self.frame, _t('FILE_EXISTS_TITLE'), _t('FILE_EXISTS', name=file_name),
+                self._parent, _t('FILE_EXISTS_TITLE'), _t('FILE_EXISTS', name=file_name),
                 [('replace', _t('REPLACE_FILE')),
                  ('keep', _t('KEEP_BOTH', name=alternative)),
                  ('cancel', _t('CANCEL'))])
@@ -2942,12 +3417,13 @@ class ScreenshotPanel:
                 output.write(data)
         except OSError as exc:
             messagebox.showerror(_t('ERROR'), _t('SCREENSHOT_SAVE_FAILED', msg=str(exc)),
-                                 parent=self.frame)
+                                 parent=self._parent)
             return None
         return file_name
 
-    def save(self):
+    def save(self, parent=None):
         """Save the last capture choosing name and folder."""
+        self.dialog_parent = parent
         screen = self.session.last_screen
         if screen is None:
             return
@@ -2963,7 +3439,7 @@ class ScreenshotPanel:
             initial = 'TI-Nspire' + ext
         initialdir = os.path.expanduser(settings.get('quick_save_folder'))
         path = filedialog.asksaveasfilename(
-            parent=self.frame, title=_t('SAVE_SCREENSHOT'), initialfile=initial,
+            parent=self._parent, title=_t('SAVE_SCREENSHOT'), initialfile=initial,
             initialdir=initialdir if os.path.isdir(initialdir) else None,
             defaultextension=ext, filetypes=types,
         )
@@ -2982,12 +3458,27 @@ class ScreenshotPanel:
                 output.write(data)
         except OSError as exc:
             messagebox.showerror(_t('ERROR'), _t('SCREENSHOT_SAVE_FAILED', msg=str(exc)),
-                                 parent=self.frame)
+                                 parent=self._parent)
             return
         self._set_status(_t('SCREENSHOT_SAVED_AS', name=os.path.basename(path)))
 
-    def open_options(self):
-        ScreenOptionsDialog(self.frame, self.session.settings).show()
+    def open_remote(self):
+        """Open the remote control window (or bring it to the front)."""
+        remote = self.remote
+        if remote is not None and not remote._destroyed:
+            remote.win.deiconify()
+            remote.win.lift()
+            remote.win.focus_force()
+            return
+        if not self.device or not self.device.is_open:
+            messagebox.showerror(_t('ERROR'), _t('DEVICE_NOT_CONNECTED_MSG'), parent=self.frame)
+            return
+        self.remote = RemoteControlWindow(self.frame, self.session, self.info_provider,
+                                          controls=self)
+        self._update_controls()
+
+    def open_options(self, parent=None):
+        ScreenOptionsDialog(parent or self.frame, self.session.settings).show()
 
     # -- live view and recording ------------------------------------------------
 
@@ -3017,16 +3508,18 @@ class ScreenshotPanel:
 
         threading.Thread(target=run, daemon=True).start()
 
-    def toggle_recording(self):
+    def toggle_recording(self, parent=None):
+        """Start or stop recording; dialogs open over parent (default: this panel)."""
+        self.dialog_parent = parent
         session = self.session
         if session.recording:
             self._run_busy(session.stop_recording)
             return
         if not self.device or not self.device.is_open:
-            messagebox.showerror(_t('ERROR'), _t('DEVICE_NOT_CONNECTED_MSG'), parent=self.frame)
+            messagebox.showerror(_t('ERROR'), _t('DEVICE_NOT_CONNECTED_MSG'), parent=self._parent)
             return
         if ffmpeg_path() is None:
-            messagebox.showerror(_t('ERROR'), _t('FFMPEG_MISSING'), parent=self.frame)
+            messagebox.showerror(_t('ERROR'), _t('FFMPEG_MISSING'), parent=self._parent)
             return
         record_format = session.settings.get('record_format')
         types = [(_t('FILETYPE_MP4'), '*.mp4'), (_t('FILETYPE_MKV'), '*.mkv')]
@@ -3034,7 +3527,7 @@ class ScreenshotPanel:
             types.reverse()
         initialdir = os.path.expanduser(session.settings.get('quick_save_folder'))
         path = filedialog.asksaveasfilename(
-            parent=self.frame, title=_t('SAVE_RECORDING_AS'),
+            parent=self._parent, title=_t('SAVE_RECORDING_AS'),
             initialfile=time.strftime(f'TI-Nspire-%Y-%m-%d_%H-%M-%S.{record_format}'),
             initialdir=initialdir if os.path.isdir(initialdir) else None,
             defaultextension='.' + record_format, filetypes=types)
@@ -3260,7 +3753,9 @@ class MainWindow:
             on_backup=lambda: self.file_browser.backup_calculator(),
             on_restore=lambda: self.file_browser.restore_backup())
         self.calc_info.frame.pack(fill=tk.X)
-        self.screenshot_panel = ScreenshotPanel(self.calc_info_frame, self.screen_session)
+        calc_info = self.calc_info
+        self.screenshot_panel = ScreenshotPanel(self.calc_info_frame, self.screen_session,
+                                                info_provider=lambda: calc_info.info)
         self.screenshot_panel.frame.pack(fill=tk.X, pady=(8, 0))
         self.file_browser = FileBrowser(
             self.file_browser_frame, self.device_manager, self.current_device,

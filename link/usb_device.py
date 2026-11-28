@@ -221,6 +221,16 @@ class NspireDevice:
         except Exception as e:
             raise NspireError(f"Screenshot failed: {e}")
 
+    def send_key(self, code: int):
+        """Press a key on the calculator (codes in link/keys.py)."""
+        try:
+            with self._lock:
+                self._get_handle().send_key(code)
+        except (NoDeviceError, NspireError, ValueError):
+            raise
+        except Exception as e:
+            raise NspireError(f"Key press failed: {e}")
+
     def list_dir(self, path: str) -> List[Dict]:
         """List directory contents"""
         path = _normalize_path(path)

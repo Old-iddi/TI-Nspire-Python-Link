@@ -325,3 +325,24 @@ RECORDING_ERROR = (
     "Il video potrebbe essere incompleto:\n{path}"
 )
 RECORDING_SAVED = "Registrazione salvata:\n{path}"
+
+# Telecomando
+REMOTE_CONTROL = "🎮 Telecomando"
+REMOTE_TITLE = "Telecomando della calcolatrice"
+REMOTE_HINT = (
+    "Clicca sui tasti della tastiera qui a destra o scrivi con la tastiera del computer: "
+    "i tasti vengono premuti sulla calcolatrice. Le scritte sopra i tasti sono le funzioni "
+    "con ctrl: premi ctrl e poi il tasto. ctrl e shift valgono per il tasto successivo; "
+    "ctrl + shift attiva le maiuscole (CAPS). Il centro del touchpad equivale a enter. "
+    "Lo schermo si aggiorna 2–3 volte al secondo; non si può toccare un punto dello "
+    "schermo, solo premere tasti."
+)
+REMOTE_WAITING = "In attesa dell'immagine dello schermo…"
+REMOTE_PRESSED = "Premuto: {name}"
+REMOTE_KEY_FAILED = "Il tasto non è arrivato alla calcolatrice: {msg}"
+REMOTE_NOT_CONNECTED = "La calcolatrice non è collegata."
+REMOTE_NO_SUCH_KEY = "«{name}» non si può scrivere con i tasti della calcolatrice."
+REMOTE_KEYPAD = "Tastiera:"
+REMOTE_MODIFIERS = "Attivi per il prossimo tasto: {mods}"
+REMOTE_NO_CODE = "«{name}» non si può premere via USB: la calcolatrice non ha un codice per questo tasto."
+REMOTE_OFF_BLOCKED = "Lo spegnimento non viene inviato: spegnerebbe anche il collegamento USB."

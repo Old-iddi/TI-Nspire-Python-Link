@@ -27,6 +27,7 @@ HEADER_SIZE = 16  # 6 uint16_t (12 bytes) + 4 uint8_t (4 bytes) = 16 bytes
 
 # CX II wraps NavNet packets in NNSE frames. Wire format reference:
 # https://github.com/Vogtinator/libnspire/blob/master/src/cx2.cpp
+# (libnspire, GNU GPL v3 or later)
 NNSE_HEADER = struct.Struct('>6B3H')
 NNSE_HOST = 0xFE
 NNSE_DEVICE = 0x01
@@ -66,6 +67,7 @@ HOST_SID_AFTER_INIT = 0x8000
 SERVICE_DEVICE_INFO = 0x4020
 SERVICE_SCREENSHOT = 0x4024
 SERVICE_DIRECTORY_LIST = 0x4060
+SERVICE_KEYPRESSES = 0x4042
 SCREENSHOT_HEADER = struct.Struct('>BI4xHHBB')
 
 # Directory commands
@@ -863,6 +865,36 @@ class Handle:
             return decode_screen(width, height, bpp, compressed)
         except ValueError as error:
             raise ProtocolError(str(error)) from error
+
+    def send_key(self, code: int):
+        """Press a key on the calculator, as if pressed on its keypad.
+
+        - Service: 0x4042 (key presses; not documented by TI).  Packet format
+          from libticalcs (TiLP project), nsp_cmd.cc, nsp_cmd_s_key,
+          Copyright (C) 1999-2005 Romain Liévin, GNU GPL v2 or later
+          (https://github.com/debrouxl/tilibs)
+        - Packet 1: 01 00 00 80
+        - Packet 2: 00 + 25 bytes: [3]=0x08, [4]=0x02 and the 24-bit key code
+          (see link/keys.py) in bytes [5] (high), [7] (middle), [23] (low)
+        The calculator only acknowledges the packets: there is no reply.
+        """
+        if not 0 <= code <= 0xFFFFFF:
+            raise ValueError(f"Invalid key code: {code:#x}")
+        self._initialize()
+        if self.connected:
+            self._service_disconnect()
+        self._service_connect(SERVICE_KEYPRESSES)
+        try:
+            self._data_write(b'\x01\x00\x00\x80')
+            event = bytearray(25)
+            event[3] = 0x08
+            event[4] = 0x02
+            event[5] = (code >> 16) & 0xFF
+            event[7] = (code >> 8) & 0xFF
+            event[23] = code & 0xFF
+            self._data_write(b'\x00' + bytes(event))
+        finally:
+            self._service_disconnect()
 
     @staticmethod
     def _parse_dir_entry(buffer: bytes) -> Optional[FileInfo]:

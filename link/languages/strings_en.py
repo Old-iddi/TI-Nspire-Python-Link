@@ -325,3 +325,24 @@ RECORDING_ERROR = (
     "The video may be incomplete:\n{path}"
 )
 RECORDING_SAVED = "Recording saved:\n{path}"
+
+# Remote control
+REMOTE_CONTROL = "🎮 Remote control"
+REMOTE_TITLE = "Calculator remote control"
+REMOTE_HINT = (
+    "Click the keys of the keypad on the right or type on your computer keyboard: the "
+    "keys are pressed on the calculator. The labels above the keys are the ctrl "
+    "functions: press ctrl, then the key. ctrl and shift apply to the next key; ctrl + "
+    "shift turns capitals on (CAPS). The centre of the touchpad works as enter. The "
+    "screen is refreshed 2–3 times per second; you cannot touch a point of the screen, "
+    "only press keys."
+)
+REMOTE_WAITING = "Waiting for the screen image…"
+REMOTE_PRESSED = "Pressed: {name}"
+REMOTE_KEY_FAILED = "The key did not reach the calculator: {msg}"
+REMOTE_NOT_CONNECTED = "The calculator is not connected."
+REMOTE_NO_SUCH_KEY = "“{name}” cannot be typed with the calculator keys."
+REMOTE_KEYPAD = "Keypad:"
+REMOTE_MODIFIERS = "On for the next key: {mods}"
+REMOTE_NO_CODE = "“{name}” cannot be pressed over USB: the calculator has no code for this key."
+REMOTE_OFF_BLOCKED = "Switching off is not sent: it would also cut the USB link."

@@ -41,6 +41,9 @@ Le calcolatrici senza orologio (CX, CX CAS) contano le date dall'accensione: per
 - **Salvataggio rapido** (facoltativo): ogni cattura viene salvata senza domande in una cartella e con un nome scelti nelle opzioni. La cartella si può scrivere o scegliere con **Sfoglia…**, ed entrambi vengono ricordati per le sessioni successive. Se la cartella non esiste, il programma propone di crearla. Se il file esiste già, puoi sostituirlo, tenerli entrambi (`nome (2).jpg`) o annullare
 - **Diretta** dello schermo della calcolatrice (circa 2–3 fotogrammi al secondo via USB sulla CX). Le operazioni sui file continuano a funzionare durante la diretta
 - **Registrazione** della diretta in **MP4** o **MKV**, di default solo video. Si può registrare anche il microfono: sceglilo nelle opzioni e, se serve, abbassane il volume (da 0 dB fino a −40 dB)
+- **Telecomando** (pulsante 🎮): una finestra mostra lo schermo ingrandito accanto alla tastiera del modello collegato (TI-Nspire CX / CX CAS, CX II / CX II CAS, Touchpad o Clickpad, scelta in automatico e modificabile). La tastiera ha gli stessi tasti, le stesse scritte e gli stessi colori della calcolatrice, disegnati con forme semplici (non è una sua immagine); le piccole scritte sopra i tasti (sui tasti, nella Clickpad) sono le funzioni con ctrl. I tasti che clicchi, o che scrivi con la tastiera del computer, vengono premuti sulla calcolatrice; ctrl + shift attiva le maiuscole (CAPS). Dalla tastiera funzionano lettere, numeri, operatori, frecce, Invio, Esc, Tab e Backspace; Ctrl+Invio dà il risultato approssimato. La calcolatrice accetta solo tasti: cliccare un punto dell'immagine dello schermo non può toccare quel punto. Lo schermo si aggiorna 2–3 volte al secondo, quindi l'effetto di ogni tasto si vede dopo un attimo. Sotto lo schermo ci sono gli stessi pulsanti Cattura schermo, Salva, Registra e Opzioni della finestra principale
+
+> **Nota sul telecomando.** La pressione dei tasti usa un servizio USB della calcolatrice che Texas Instruments non documenta. Il suo formato viene da [libticalcs](https://github.com/debrouxl/tilibs) (progetto TiLP). È stato provato su una TI-Nspire CX CAS con OS 4.5.3, l'unica tastiera che si è potuta provare: lì funzionano tutti i tasti, compresi trig ed e^x, i cui codici sono stati trovati provando i numeri di tasto liberi. Non esiste un codice per il tasto scratchpad, per l'aiuto (ctrl + trig) e per capture (ctrl + .): la tastiera lo segnala quando vengono cliccati. Lo spegnimento (ctrl + on) non viene mai inviato. Le tastiere CX II, Touchpad e Clickpad usano gli stessi codici ma non sono state provate su quelle calcolatrici.
 
 > **Nota sugli appunti.** Le immagini vengono copiate con la libreria Python [copykitten](https://pypi.org/project/copykitten/), installata insieme alle altre dipendenze: così non serve nessun programma del sistema operativo, su Windows, macOS e Linux (X11). Su Linux il contenuto degli appunti normalmente appartiene al programma che l'ha copiato e sparisce quando quel programma viene chiuso. Per evitarlo, la copia lascia un piccolo processo in background che mantiene l'immagine disponibile anche dopo la chiusura di TI-Nspire Python Link. Il processo termina da solo appena si copia qualcos'altro. Solo se la libreria non si può usare (per esempio in una sessione Wayland senza supporto X11) vengono usati `wl-copy` o `xclip`, se installati.
 
@@ -190,6 +193,9 @@ ti-nspire-python-link/
 │   ├── screenshot.py             Decodifica della schermata, codifica PNG/JPG
 │   ├── live_view.py              Cattura continua dello schermo
 │   ├── recorder.py               Registrazione della diretta con ffmpeg
+│   ├── keys.py                   Codici dei tasti e corrispondenza con la tastiera del computer
+│   ├── keypads.py                Tastiere di ogni modello (disposizione, scritte, colori)
+│   ├── remote.py                 Invio ordinato della pressione dei tasti
 │   ├── clipboard.py              Copia delle immagini negli appunti
 │   ├── settings.py               Opzioni salvate
 │   ├── languages/                Stringhe dell'interfaccia (inglese, italiano)
@@ -263,3 +269,8 @@ termini della GNU General Public License v3.0 (GPL-3.0).
 ## Contributori
 
 - [Old-iddi](https://github.com/Old-iddi): supporto alle CX II / CX II CAS e funzione di screenshot
+
+Codice e dati da altri progetti liberi, usati secondo le loro licenze (compatibili con la GPL-3.0):
+
+- [libticalcs](https://github.com/debrouxl/tilibs) (progetto TiLP, GPL v2 o successiva): i codici dei tasti del telecomando vengono da `keysnsp.h` (© 2016 Lionel Debroux) e il formato dei pacchetti di pressione dei tasti da `nsp_cmd.cc` (`nsp_cmd_s_key`, © 1999-2005 Romain Liévin).
+- [libnspire](https://github.com/Vogtinator/libnspire) (GPL v3 o successiva): il trasporto NNSE di CX II / CX II CAS (`cx2.cpp`) e i codici di batteria, tipo di hardware e livello di esecuzione delle informazioni sulla calcolatrice.

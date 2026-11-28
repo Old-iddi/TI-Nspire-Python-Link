@@ -41,6 +41,9 @@ Calculators without a clock (CX, CX CAS) count dates from when they were switche
 - **Quick save** (optional): each capture is saved without questions in a folder and with a name chosen in the options. The folder can be typed or picked with **Browse…**, and both are remembered for the next sessions. If the folder does not exist, the program offers to create it. If the file already exists, you can replace it, keep both (`name (2).jpg`) or cancel
 - **Live view** of the calculator screen (about 2–3 frames per second over USB on the CX). File operations keep working during the live view
 - **Recording** of the live view to **MP4** or **MKV**, video only by default. The microphone can be recorded too: choose it in the options and lower its volume if needed (from 0 dB down to −40 dB)
+- **Remote control** (🎮 button): a window shows the screen in large size next to the keypad of the connected model (TI-Nspire CX / CX CAS, CX II / CX II CAS, Touchpad or Clickpad, chosen automatically and changeable). The keypad has the same keys, labels and colours as the calculator, drawn with simple shapes (not a picture of it); the small labels above the keys (on the keys, on the Clickpad) are their ctrl functions. The keys you click, or type on the computer keyboard, are pressed on the calculator; ctrl + shift turns capitals on (CAPS). Letters, digits, operators, arrows, Enter, Esc, Tab and Backspace work from the keyboard; Ctrl+Enter gives the approximate result. The calculator only accepts keys: clicking a point of the screen image cannot touch that point. The screen is refreshed 2–3 times per second, so each key shows its effect after a moment. Under the screen there are the same Take Screenshot, Save, Record and Options buttons as in the main window
+
+> **Note on the remote control.** The key presses use a USB service of the calculator that Texas Instruments does not document. Its format comes from [libticalcs](https://github.com/debrouxl/tilibs) (TiLP project). It was tested on a TI-Nspire CX CAS with OS 4.5.3, the only keypad that could be tested: there every key works, including trig and e^x, whose codes were found by trying the free key numbers. No code exists for the scratchpad key, help (ctrl + trig) and capture (ctrl + .): the keypad says so when they are clicked. Switching off (ctrl + on) is never sent. The CX II, Touchpad and Clickpad keypads use the same codes but have not been tested on those calculators.
 
 > **Note on the clipboard.** Images are copied with the Python library [copykitten](https://pypi.org/project/copykitten/), installed with the other dependencies, so no program of the operating system is needed on Windows, macOS or Linux (X11). On Linux the clipboard content normally belongs to the program that copied it and disappears when that program is closed. To avoid this, the copy leaves a small background process that keeps the image available even after TI-Nspire Python Link is closed. The process ends by itself as soon as something else is copied. Only if the library cannot be used (for example in a Wayland session without X11 support), `wl-copy` or `xclip` are used when installed.
 
@@ -190,6 +193,9 @@ ti-nspire-python-link/
 │   ├── screenshot.py             Screen capture decoding, PNG/JPG encoding
 │   ├── live_view.py              Continuous screen capture
 │   ├── recorder.py               Live view recording with ffmpeg
+│   ├── keys.py                   Calculator key codes and computer keyboard mapping
+│   ├── keypads.py                Keypads of each model (layout, labels, colours)
+│   ├── remote.py                 Sending key presses in order
 │   ├── clipboard.py              Copying images to the clipboard
 │   ├── settings.py               Saved options
 │   ├── languages/                UI strings (English, Italian)
@@ -263,3 +269,8 @@ terms of the GNU General Public License v3.0 (GPL-3.0).
 ## Contributors
 
 - [Old-iddi](https://github.com/Old-iddi): CX II / CX II CAS support and screenshot function
+
+Code and data from other free projects, used under their licences (compatible with GPL-3.0):
+
+- [libticalcs](https://github.com/debrouxl/tilibs) (TiLP project, GPL v2 or later): the remote control key codes come from `keysnsp.h` (© 2016 Lionel Debroux) and the key-press packet format from `nsp_cmd.cc` (`nsp_cmd_s_key`, © 1999-2005 Romain Liévin).
+- [libnspire](https://github.com/Vogtinator/libnspire) (GPL v3 or later): the NNSE transport of the CX II / CX II CAS (`cx2.cpp`) and the battery, hardware type and run level codes of the calculator information.
