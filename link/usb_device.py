@@ -82,6 +82,11 @@ class NspireDevice:
                 # Create communication handle
                 self.handle = Handle(self.device)
                 self.handle._ensure_open()
+                # Complete the handshake now: opening resets the device, which
+                # then waits for the reply to its address request. Closing it
+                # without that reply made the first operation after the next
+                # open hang until the USB timeout.
+                self.handle._initialize()
                 self.is_open = True
                 return True
             except Exception as e:
@@ -440,9 +445,19 @@ class NspireDevice:
             raise NspireError(f"Create directory failed: {e}")
 
     def _check_destination_free(self, dest: str):
-        """Raise if dest already exists: copy/move never overwrite."""
+        """Raise if dest cannot be created: copy/move never overwrite, and
+        the folder that will contain it must exist."""
         if self.exists(dest):
             raise NspireError(f"Destination already exists: {dest}")
+        parent = dest.rsplit('/', 1)[0] or '/'
+        if parent != '/':
+            try:
+                with self._lock:
+                    is_dir = self._get_handle().attr(parent).is_dir
+            except NotFoundError:
+                is_dir = False
+            if not is_dir:
+                raise NotFoundError(f"Destination folder does not exist: {parent}")
 
     def move_file(self, src: str, dest: str):
         """Move/rename a file or directory on the calculator.

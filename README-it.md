@@ -35,7 +35,7 @@ Quando [tkinterdnd2](https://github.com/pmgagne/tkinterdnd2) è installato (incl
 ### Operazioni sui file affidabili
 Il protocollo USB della TI-Nspire ha limiti pratici sull'hardware reale (ad esempio, i comandi di copia nativi falliscono oltre 32 KiB e le directory vuote devono essere eliminate prima di rimuovere una cartella). TI-Nspire Python Link rileva questi casi e applica fallback trasparenti: lettura/scrittura per file di grandi dimensioni, eliminazione e copia ricorsive costruite a partire da comandi più semplici.
 
-La calcolatrice memorizza solo file `.tns`: gli altri file vengono rifiutati dalla calcolatrice stessa (caricando una cartella vengono saltati ed elencati al termine). Il suo file system non distingue maiuscole e minuscole: è comunque possibile rinominare un file cambiando solo maiuscole/minuscole.
+La calcolatrice memorizza solo file `.tns`: gli altri file vengono rifiutati dalla calcolatrice stessa (caricando una cartella vengono saltati ed elencati al termine). Il suo file system non distingue maiuscole e minuscole: è comunque possibile rinominare un file cambiando solo maiuscole/minuscole. Le cartelle possono essere annidate al massimo su 10 livelli.
 
 ### Lingue
 - L'interfaccia è disponibile in **inglese** (lingua predefinita) e **italiano**

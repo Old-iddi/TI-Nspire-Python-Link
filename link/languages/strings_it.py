@@ -188,5 +188,4 @@ DEVICE_REQUIRES_DRIVERS = (
 )
 CONNECTED_TO = "Connesso a {name}"
 FAILED_OPEN_DEVICE = "Impossibile aprire il dispositivo"
-CX2_NOT_SUPPORTED = "I modelli CX II non sono ancora supportati: la comunicazione probabilmente non funzionerà"
 DEVICE_ENTRY = "{name} (Bus {bus}, Ind {addr}){drivers}"

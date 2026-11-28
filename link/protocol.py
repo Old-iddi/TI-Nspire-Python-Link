@@ -1046,10 +1046,14 @@ class Handle:
 
             # Acknowledge end of transfer
             self._data_write(struct.pack('>H', 0xFF00))
-
-            return bytes(buffer)
         finally:
             self._service_disconnect()
+
+        # The calculator "reads" a folder as an empty file: report it instead
+        # of returning empty data.
+        if data_len == 0 and self.attr(path).is_dir:
+            raise ProtocolError(f"{path} is a folder, not a file")
+        return bytes(buffer)
     
     def write_file(self, path: str, data: bytes, progress_callback: Optional[Callable[[int], None]] = None):
         """Write file to calculator.
@@ -1109,6 +1113,10 @@ class Handle:
                 raise ProtocolError("No final response")
             
             result = struct.unpack('>H', response[0:2])[0]
+            if result == 0xFF09:
+                # Observed on real hardware when the parent folder is missing
+                raise NotFoundError(f"Destination folder does not exist: "
+                                    f"{path.rsplit('/', 1)[0] or '/'}")
             if result != 0xFF00:
                 raise ProtocolError(f"Write failed: 0x{result:04x}")
         finally:
@@ -1143,6 +1151,9 @@ class Handle:
             if result != 0xFF00:
                 if result == 0xFF0A:
                     raise NotFoundError(f"File not found: 0x{result:04x}")
+                if result == 0xFF0C:
+                    # Observed on real hardware when path is a folder
+                    raise ProtocolError(f"{path} is a folder, not a file")
                 raise ProtocolError(f"Delete failed: 0x{result:04x}")
         finally:
             self._service_disconnect()
@@ -1208,8 +1219,14 @@ class Handle:
                 raise ProtocolError("No response to create directory request")
             
             result = struct.unpack('>H', response[0:2])[0]
+            if result == 0xFF12:
+                raise ProtocolError(f"An item named {path} already exists")
+            if result == 0xFF14:
+                # Observed on real hardware: at most 10 nested folders
+                raise ProtocolError(f"Cannot create {path}: too many nested folders "
+                                    f"(the calculator allows at most 10 levels)")
             if result != 0xFF00:
-                raise ProtocolError(f"Directory already exists or cannot be created: 0x{result:04x}")
+                raise ProtocolError(f"Cannot create folder {path}: 0x{result:04x}")
         finally:
             self._service_disconnect()
     

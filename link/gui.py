@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 import os
 import threading
-from typing import Optional, List, Dict, Tuple
+from typing import Callable, Optional, List, Dict, Tuple
 
 from .usb_device import (DeviceManager, DeviceInfo, NspireDevice, NoDeviceError,
                          ProtocolTimeoutError, WriteRejectedError, check_local_name)
@@ -14,6 +14,15 @@ from .languages import i18n
 
 def _t(key: str, **kwargs) -> str:
     return i18n.tr(key, **kwargs)
+
+
+# Threads and Tk objects: this module never uses tk.StringVar/DoubleVar and
+# releases screenshot images explicitly from the Tk thread. Tk variables and
+# images unset themselves in Tcl when destroyed; when they end up in a
+# reference cycle (e.g. captured by a progress callback) Python's garbage
+# collector may destroy them in a worker thread that is just starting, while
+# the Tk thread waits for it in Thread.start(): the two threads then wait for
+# each other forever and the whole GUI freezes.
 
 
 def _grab_set(w) -> None:
@@ -85,8 +94,8 @@ class CalcFolderPickerDialog:
         nav = ttk.Frame(self.dlg)
         nav.pack(fill=tk.X, padx=5, pady=5)
         ttk.Label(nav, text=_t('PATH')).pack(side=tk.LEFT)
-        self._path_var = tk.StringVar(value=initial_path)
-        self._path_entry = ttk.Entry(nav, textvariable=self._path_var)
+        self._path_entry = ttk.Entry(nav)
+        self._path_entry.insert(0, initial_path)
         self._path_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
         self._path_entry.bind('<Return>', lambda e: self._navigate_to_entry())
         self._back_btn = ttk.Button(nav, text=_t('BACK'), command=self._go_back)
@@ -130,11 +139,12 @@ class CalcFolderPickerDialog:
         self._navigate(new)
 
     def _navigate_to_entry(self):
-        self._navigate(_normalize_calc_path(self._path_var.get().strip()))
+        self._navigate(_normalize_calc_path(self._path_entry.get().strip()))
 
     def _navigate(self, path: str):
         self._current_path = path
-        self._path_var.set(path)
+        self._path_entry.delete(0, tk.END)
+        self._path_entry.insert(0, path)
         self._sel_label.config(text=_t('DESTINATION', path=path))
         self._load()
 
@@ -263,18 +273,21 @@ class FileBrowser:
         self.path_label = ttk.Label(self.path_frame, text=_t('PATH'))
         self.path_label.pack(side=tk.LEFT)
 
-        self.path_entry = ttk.Entry(self.path_frame, width=50)
-        self.path_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
-        self.path_entry.insert(0, self.current_path)
-        self.path_entry.bind('<Return>', self._on_path_change)
+        # The buttons are packed before the entry: when the window is narrow
+        # (or the labels are long, e.g. in Italian) the entry shrinks
+        # instead of the buttons being cut.
+        self.refresh_btn = ttk.Button(self.path_frame, text=_t('REFRESH'),
+                                      command=self.refresh)
+        self.refresh_btn.pack(side=tk.RIGHT, padx=2)
 
         self.back_btn = ttk.Button(self.path_frame, text=_t('BACK'),
                                    command=self._go_back)
-        self.back_btn.pack(side=tk.LEFT, padx=2)
+        self.back_btn.pack(side=tk.RIGHT, padx=2)
 
-        self.refresh_btn = ttk.Button(self.path_frame, text=_t('REFRESH'),
-                                      command=self.refresh)
-        self.refresh_btn.pack(side=tk.LEFT, padx=2)
+        self.path_entry = ttk.Entry(self.path_frame, width=20)
+        self.path_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+        self.path_entry.insert(0, self.current_path)
+        self.path_entry.bind('<Return>', self._on_path_change)
 
         # ---- File list -------------------------------------------------------
         list_frame = ttk.Frame(self.frame)
@@ -1180,14 +1193,14 @@ class FileBrowser:
             title = _t('UPLOADING_FOLDER')
             status = _t('UPLOADING_ITEMS', count=len(jobs))
 
-        window, current_label, progress_var, stop_animation = \
+        window, current_label, progress_bar, stop_animation = \
             self._make_transfer_window(title, status)
         state = {'label': '', 'bytes': 0}
 
         def render(st):
             current_label.config(text=st['label'])
             if total_size > 0:
-                progress_var.set(min(st['bytes'] / total_size * 100, 100))
+                progress_bar.configure(value=min(st['bytes'] / total_size * 100, 100))
 
         self._poll_progress(window, state, render)
 
@@ -1266,13 +1279,12 @@ class FileBrowser:
         ttk.Label(window, text=status_text).pack(pady=5)
         current_label = ttk.Label(window, text="", font=('TkDefaultFont', 9))
         current_label.pack(pady=2)
-        progress_var = tk.DoubleVar()
-        ttk.Progressbar(window, variable=progress_var,
-                        maximum=100, length=450).pack(pady=5)
+        progress_bar = ttk.Progressbar(window, maximum=100, length=450)
+        progress_bar.pack(pady=5)
         activity_label = ttk.Label(window, text="")
         activity_label.pack(pady=2)
         stop_animation = self._start_in_progress_animation(window, activity_label)
-        return window, current_label, progress_var, stop_animation
+        return window, current_label, progress_bar, stop_animation
 
     def _poll_progress(self, window: tk.Toplevel, state: Dict, render):
         """Show, from the Tk thread, the progress a worker stores in state.
@@ -1362,14 +1374,14 @@ class FileBrowser:
             return
 
         n_total = len(items)
-        window, current_label, progress_var, stop_animation = \
+        window, current_label, progress_bar, stop_animation = \
             self._make_transfer_window(_t('DOWNLOADING'),
                                        _t('DOWNLOADING_ITEMS', count=n_total))
         state = {'label': '', 'pct': 0.0}
 
         def render(st):
             current_label.config(text=st['label'])
-            progress_var.set(st['pct'])
+            progress_bar.configure(value=st['pct'])
 
         self._poll_progress(window, state, render)
 
@@ -1457,9 +1469,7 @@ class FileBrowser:
         current_item_label = ttk.Label(progress_window, text="",
                                        font=('TkDefaultFont', 9))
         current_item_label.pack(pady=2)
-        progress_var = tk.DoubleVar()
         progress_bar = ttk.Progressbar(progress_window,
-                                       variable=progress_var,
                                        maximum=100, length=450)
         progress_bar.pack(pady=5)
         progress_label = ttk.Label(progress_window, text="0 / 0")
@@ -1495,7 +1505,7 @@ class FileBrowser:
                             progress_label.config(
                                 text=f"{cur} / {total_items}")
                             if total_items > 0:
-                                progress_var.set(cur / total_items * 100)
+                                progress_bar.configure(value=cur / total_items * 100)
 
                     if not self._destroyed and progress_window.winfo_exists():
                         progress_window.after(0, upd)
@@ -1612,9 +1622,8 @@ class FileBrowser:
         activity_label.pack(pady=5)
         stop_animation = self._start_in_progress_animation(
             progress_window, activity_label)
-        progress_var = tk.DoubleVar()
-        ttk.Progressbar(progress_window, variable=progress_var,
-                        maximum=100).pack(pady=10, padx=20, fill=tk.X)
+        progress_bar = ttk.Progressbar(progress_window, maximum=100)
+        progress_bar.pack(pady=10, padx=20, fill=tk.X)
 
         def copy():
             copied = 0
@@ -1631,7 +1640,7 @@ class FileBrowser:
                             current_item_label.config(
                                 text=_t('COPYING_ITEM', item_type=item_type, name=name))
                             if total:
-                                progress_var.set(cur / total * 100)
+                                progress_bar.configure(value=cur / total * 100)
 
                     if not self._destroyed and progress_window.winfo_exists():
                         progress_window.after(0, upd)
@@ -1719,9 +1728,8 @@ class FileBrowser:
         current_item_label.pack(pady=10)
         progress_label = ttk.Label(progress_window, text="0 / 0")
         progress_label.pack(pady=5)
-        progress_var = tk.DoubleVar()
-        ttk.Progressbar(progress_window, variable=progress_var,
-                        maximum=100).pack(pady=10, padx=20, fill=tk.X)
+        progress_bar = ttk.Progressbar(progress_window, maximum=100)
+        progress_bar.pack(pady=10, padx=20, fill=tk.X)
 
         def move():
             moved = 0
@@ -1739,7 +1747,7 @@ class FileBrowser:
                                 text=_t('MOVING_ITEM', item_type=item_type, name=name))
                             progress_label.config(text=f"{cur} / {total}")
                             if total:
-                                progress_var.set(cur / total * 100)
+                                progress_bar.configure(value=cur / total * 100)
 
                     if not self._destroyed and progress_window.winfo_exists():
                         progress_window.after(0, upd)
@@ -2062,11 +2070,16 @@ class CalculatorInfo:
 class ScreenshotPanel:
     """Show the current screenshot and save the original capture on demand."""
 
-    def __init__(self, parent, device: NspireDevice):
+    def __init__(self, parent, device: NspireDevice, png: Optional[bytes] = None,
+                 on_capture: Optional[Callable[[bytes], None]] = None):
+        """png: capture to show at once (e.g. after a language change).
+        on_capture: called with every new capture."""
         self.device = device
+        self._on_capture = on_capture
         self._png: Optional[bytes] = None
         self._photo: Optional[tk.PhotoImage] = None
         self.frame = ttk.LabelFrame(parent, text=_t('SCREENSHOT'))
+        self.frame.bind('<Destroy>', self._on_destroy, add='+')
         self._window = self.frame.winfo_toplevel()
 
         actions = ttk.Frame(self.frame)
@@ -2077,6 +2090,26 @@ class ScreenshotPanel:
         self.save_btn.pack(side=tk.LEFT, padx=2)
 
         self.preview = ttk.Label(self.frame, anchor=tk.CENTER)
+        if png is not None:
+            try:
+                self._show_png(png)
+            except tk.TclError:
+                pass
+
+    def _on_destroy(self, event):
+        if event.widget is not self.frame:
+            return
+        # Release the image now, in the Tk thread: see the note at the top
+        # of this module about Tk objects and threads.
+        self._photo = None
+
+    def _show_png(self, png: bytes):
+        photo = tk.PhotoImage(master=self.frame, data=png, format='png')
+        self.preview.configure(image=photo)
+        self.preview.pack(padx=5, pady=(0, 5))
+        self._photo = photo
+        self._png = png
+        self.save_btn.configure(state=tk.NORMAL)
 
     def capture(self):
         if not self.device.is_open:
@@ -2104,12 +2137,9 @@ class ScreenshotPanel:
         self.capture_btn.configure(text=_t('TAKE_SCREENSHOT'), state=tk.NORMAL)
         if error is None:
             try:
-                photo = tk.PhotoImage(master=self.frame, data=png, format='png')
-                self.preview.configure(image=photo)
-                self.preview.pack(padx=5, pady=(0, 5))
-                self._photo = photo
-                self._png = png
-                self.save_btn.configure(state=tk.NORMAL)
+                self._show_png(png)
+                if self._on_capture:
+                    self._on_capture(png)
                 return
             except tk.TclError as exc:
                 error = str(exc)
@@ -2154,6 +2184,9 @@ class MainWindow:
 
         self.device_manager = DeviceManager()
         self.current_device: Optional[NspireDevice] = None
+        # Last screenshot of the device in use, shown again when the panel is
+        # rebuilt (language change)
+        self._last_screenshot: Optional[bytes] = None
         self.devices: Dict[Tuple[int, int], DeviceInfo] = {}
         self._lang_codes = list(self._LANG_DISPLAY.keys())
 
@@ -2272,6 +2305,7 @@ class MainWindow:
             if self.current_device:
                 # The calculator was unplugged: clear its panels
                 self.current_device = None
+                self._last_screenshot = None
                 self._update_ui()
             self.status_bar.config(text=_t('NO_DEVICES_FOUND'))
 
@@ -2280,10 +2314,7 @@ class MainWindow:
         return browser is not None and not browser._destroyed
 
     def _connected_status(self, dev_info: DeviceInfo) -> str:
-        text = _t('CONNECTED_TO', name=dev_info.name)
-        if dev_info.is_cx_ii:
-            text += " – " + _t('CX2_NOT_SUPPORTED')
-        return text
+        return _t('CONNECTED_TO', name=dev_info.name)
 
     def _on_device_select(self, event=None, force_reopen: bool = False):
         selection = self.device_combo.current()
@@ -2304,6 +2335,8 @@ class MainWindow:
             return
         if self.current_device and (self.current_device is not device or force_reopen):
             self.current_device.close()
+        if device is not self.current_device:
+            self._last_screenshot = None
         self.current_device = device
         if not self.current_device:
             self.status_bar.config(text=_t('DEVICE_NOT_FOUND'))
@@ -2327,13 +2360,18 @@ class MainWindow:
         self.calc_info = CalculatorInfo(
             self.calc_info_frame, self.device_manager, self.current_device)
         self.calc_info.frame.pack(fill=tk.X)
-        self.screenshot_panel = ScreenshotPanel(self.calc_info_frame, self.current_device)
+        self.screenshot_panel = ScreenshotPanel(
+            self.calc_info_frame, self.current_device, png=self._last_screenshot,
+            on_capture=self._remember_screenshot)
         self.screenshot_panel.frame.pack(fill=tk.X, pady=(10, 0))
         self.file_browser = FileBrowser(
             self.file_browser_frame, self.device_manager, self.current_device,
             on_storage_change=self.calc_info.refresh)
         self.file_browser.frame.pack(fill=tk.BOTH, expand=True)
         self.file_browser.refresh()
+
+    def _remember_screenshot(self, png: bytes):
+        self._last_screenshot = png
 
     def _on_device_change(self, event_type: str, bus: int, addr: int):
         self.root.after(0, self._enumerate_devices)
