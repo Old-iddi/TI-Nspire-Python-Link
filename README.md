@@ -28,7 +28,8 @@ When [tkinterdnd2](https://github.com/pmgagne/tkinterdnd2) is installed (include
 ### Device support
 - Automatic USB device detection with hot-plug monitoring
 - Works with classic TI-Nspire models (Clickpad, Touchpad, CX, CX CAS)
-- **CX II / CX II CAS** are detected but **not supported yet**: they need an additional USB transport layer (implemented by libnspire's `cx2.cpp`) that this application does not implement
+- **CX II / CX II CAS** supported through the additional NNSE USB transport layer (as in libnspire's `cx2.cpp`)
+- **Screenshot** of the calculator screen, with preview and PNG export
 - Displays calculator name, OS version, storage usage, and RAM usage
 
 ### Robust file operations
@@ -47,7 +48,7 @@ The calculator only stores `.tns` files: other files are rejected by the calcula
 | Model family | USB Product ID |
 |---|---|
 | TI-Nspire (Clickpad, Touchpad, CX, CX CAS) | `0xE012` |
-| TI-Nspire CX II / CX II CAS (not supported yet) | `0xE022` |
+| TI-Nspire CX II / CX II CAS | `0xE022` |
 
 All models use Texas Instruments vendor ID `0x0451`.
 
@@ -165,6 +166,7 @@ ti-nspire-python-link/
 │   ├── gui.py                    Tkinter GUI
 │   ├── usb_device.py             Device manager and high-level file API
 │   ├── protocol.py               USB protocol implementation
+│   ├── screenshot.py             Screen capture decoding to PNG
 │   ├── languages/                UI strings (English, Italian)
 │   └── debug_config.py           Debug logging setup (set DEBUG=1)
 └── requirements.txt
@@ -227,4 +229,8 @@ Copyright (C) 2026 Luigi De Paola
 TI-Nspire Python Link is free software: you can redistribute it and/or modify it under the
 terms of the GNU General Public License v3.0 (GPL-3.0).
 
+---
 
+## Contributors
+
+- [Old-iddi](https://github.com/Old-iddi): CX II / CX II CAS support and screenshot function

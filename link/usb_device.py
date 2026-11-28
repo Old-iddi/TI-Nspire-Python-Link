@@ -174,6 +174,16 @@ class NspireDevice:
             pass
         return "TI-Nspire"
 
+    def capture_screenshot(self) -> bytes:
+        """Return the connected calculator's screen as a PNG."""
+        try:
+            with self._lock:
+                return self._get_handle().capture_screenshot()
+        except (NoDeviceError, NspireError):
+            raise
+        except Exception as e:
+            raise NspireError(f"Screenshot failed: {e}")
+
     def list_dir(self, path: str) -> List[Dict]:
         """List directory contents"""
         path = _normalize_path(path)

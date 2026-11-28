@@ -44,6 +44,15 @@ DOWNLOAD = "Download"
 RENAME = "Rename"
 DELETE = "Delete"
 
+# Screenshot panel
+SCREENSHOT = "Screenshot"
+TAKE_SCREENSHOT = "Take Screenshot"
+CAPTURING_SCREENSHOT = "Capturing…"
+SAVE = "Save"
+SAVE_SCREENSHOT = "Save Screenshot"
+SCREENSHOT_FAILED = "Couldn't capture the calculator screen: {msg}"
+SCREENSHOT_SAVE_FAILED = "Couldn't save the screenshot: {msg}"
+
 # FileBrowser – context menu
 CTX_PRESS_ESC = "Press ESC to close"
 

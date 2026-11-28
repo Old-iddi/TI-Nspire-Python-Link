@@ -28,7 +28,8 @@ Quando [tkinterdnd2](https://github.com/pmgagne/tkinterdnd2) è installato (incl
 ### Supporto dispositivi
 - Rilevamento automatico del dispositivo USB con monitoraggio hot-plug
 - Compatibile con i modelli TI-Nspire classici (Clickpad, Touchpad, CX, CX CAS)
-- Le **CX II / CX II CAS** vengono rilevate ma **non sono ancora supportate**: richiedono un livello di trasporto USB aggiuntivo (implementato in `cx2.cpp` di libnspire) che questa applicazione non implementa
+- Supporto alle **CX II / CX II CAS** tramite il livello di trasporto USB aggiuntivo NNSE (come in `cx2.cpp` di libnspire)
+- **Screenshot** dello schermo della calcolatrice, con anteprima ed esportazione in PNG
 - Visualizzazione del nome della calcolatrice, versione del sistema operativo, utilizzo dello storage e della RAM
 
 ### Operazioni sui file affidabili
@@ -47,7 +48,7 @@ La calcolatrice memorizza solo file `.tns`: gli altri file vengono rifiutati dal
 | Famiglia di modelli | USB Product ID |
 |---|---|
 | TI-Nspire (Clickpad, Touchpad, CX, CX CAS) | `0xE012` |
-| TI-Nspire CX II / CX II CAS (non ancora supportate) | `0xE022` |
+| TI-Nspire CX II / CX II CAS | `0xE022` |
 
 Tutti i modelli utilizzano il vendor ID Texas Instruments `0x0451`.
 
@@ -165,6 +166,7 @@ ti-nspire-python-link/
 │   ├── gui.py                    GUI Tkinter
 │   ├── usb_device.py             Gestione dispositivo e API file di alto livello
 │   ├── protocol.py               Implementazione del protocollo USB
+│   ├── screenshot.py             Decodifica della schermata in PNG
 │   ├── languages/                Stringhe dell'interfaccia (inglese, italiano)
 │   └── debug_config.py           Configurazione del logging di debug (imposta DEBUG=1)
 └── requirements.txt
@@ -227,3 +229,8 @@ Copyright (C) 2026 Luigi De Paola
 TI-Nspire Python Link è software libero: puoi redistribuirlo e/o modificarlo secondo i
 termini della GNU General Public License v3.0 (GPL-3.0).
 
+---
+
+## Contributori
+
+- [Old-iddi](https://github.com/Old-iddi): supporto alle CX II / CX II CAS e funzione di screenshot
