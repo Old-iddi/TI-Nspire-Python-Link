@@ -6,13 +6,37 @@ import usb.core
 import usb.util
 import threading
 import time
-from typing import Optional, Dict, Tuple, List
+import zipfile
+from typing import Callable, Optional, Dict, Tuple, List
 from dataclasses import dataclass
 
 # TI-Nspire USB Vendor ID and Product IDs
 from .protocol import (VID, PID, PID_CX2, Handle, ProtocolError as NspireError, NoDeviceError,
                        NotFoundError, WriteRejectedError, ProtocolTimeoutError,
                        Info as NspireInfo, FileInfo as NspireFileInfo)
+from .screenshot import Screen
+
+# Comment stored in the backup archives created by this application
+BACKUP_COMMENT = b"TI-Nspire Python Link backup"
+
+# System files that must never be read: reading NspireLogs.zip (listed with
+# size 0) times out and leaves the calculator unresponsive, until it drops
+# off the USB bus.  Names are compared case-insensitively.
+PROTECTED_FILES = frozenset({'nspirelogs.zip'})
+
+
+def is_protected_file(path: str) -> bool:
+    """True for calculator system files that must not be read or copied."""
+    return path.rstrip('/').rsplit('/', 1)[-1].lower() in PROTECTED_FILES
+
+
+class ProtectedFileError(NspireError):
+    """Reading this system file would make the calculator stop responding."""
+
+    def __init__(self, path: str):
+        super().__init__(f"{path} is a calculator system file and cannot be read "
+                         f"(reading it makes the calculator stop responding)")
+        self.path = path
 
 
 def _normalize_path(path: str) -> str:
@@ -111,6 +135,10 @@ class NspireDevice:
 
         Must be called with self._lock held.
         """
+        if self.handle and self.handle.broken:
+            # The last transfer failed half-way: start a new session (open()
+            # resets the USB device) instead of continuing out of step.
+            self.close()
         if not self.is_open or not self.handle:
             if not self.open():
                 raise NspireError("Device not open")
@@ -181,9 +209,13 @@ class NspireDevice:
 
     def capture_screenshot(self) -> bytes:
         """Return the connected calculator's screen as a PNG."""
+        return self.capture_screen().to_png()
+
+    def capture_screen(self) -> Screen:
+        """Return the connected calculator's screen pixels."""
         try:
             with self._lock:
-                return self._get_handle().capture_screenshot()
+                return self._get_handle().capture_screen()
         except (NoDeviceError, NspireError):
             raise
         except Exception as e:
@@ -233,6 +265,8 @@ class NspireDevice:
 
     def read_file(self, path: str, progress_callback=None) -> bytes:
         """Read a file from the calculator"""
+        if is_protected_file(path):
+            raise ProtectedFileError(_normalize_path(path))
         try:
             with self._lock:
                 return self._get_handle().read_file(path, progress_callback)
@@ -374,17 +408,22 @@ class NspireDevice:
 
         return skipped
 
-    def download_directory(self, remote_dir: str, local_base_dir: str, progress_callback=None):
+    def download_directory(self, remote_dir: str, local_base_dir: str,
+                           progress_callback=None) -> List[str]:
         """Download a directory recursively from the calculator
 
         Args:
             remote_dir: Directory path on calculator to download
             local_base_dir: Local directory where to save the downloaded files
             progress_callback: Optional callback(current_file, file_num, total_files, bytes_downloaded, total_bytes)
+
+        Returns:
+            The protected system files that were not downloaded
         """
         # Collect all files and directories first: a listing error aborts
         # the download instead of silently skipping part of the tree.
         files_to_download = []
+        skipped: List[str] = []
         dirs_to_create = [local_base_dir]
         total_size = 0
 
@@ -396,6 +435,8 @@ class NspireDevice:
                 if item['is_dir']:
                     dirs_to_create.append(local_item_path)
                     collect_files(item['path'], local_item_path)
+                elif is_protected_file(item['path']):
+                    skipped.append(item['path'])
                 else:
                     total_size += item['size']
                     files_to_download.append((item['path'], local_item_path, item['size']))
@@ -429,6 +470,190 @@ class NspireDevice:
                 f.write(data)
 
             total_downloaded += len(data)
+
+        return skipped
+
+    # -----------------------------------------------------------------------
+    # Backup and restore
+    # -----------------------------------------------------------------------
+
+    def _collect_tree(self, root: str) -> Tuple[List[str], List[Tuple[str, int]]]:
+        """Return (folders, [(file, size)]) below root, as paths relative to it.
+
+        Parents always come before their children.
+        """
+        folders: List[str] = []
+        files: List[Tuple[str, int]] = []
+
+        def walk(path: str, rel: str):
+            for item in self.list_dir(path):
+                name = check_local_name(item['name'])
+                item_rel = f"{rel}/{name}" if rel else name
+                if item['is_dir']:
+                    folders.append(item_rel)
+                    walk(item['path'], item_rel)
+                else:
+                    files.append((item_rel, item['size']))
+
+        walk(_normalize_path(root), "")
+        return folders, files
+
+    def backup_to_zip(self, zip_path: str, remote_root: str = "/",
+                      progress_callback: Optional[Callable[[str, int, int, int, int], None]] = None
+                      ) -> Dict[str, int]:
+        """Save every file and folder below remote_root into a ZIP archive.
+
+        The archive is written to a temporary file that replaces zip_path
+        only when the backup is complete, so a failed backup never leaves a
+        truncated archive behind.
+
+        Args:
+            progress_callback: callback(current_path, file_num, total_files,
+                bytes_done, total_bytes)
+
+        Only .tns files are saved: they are the only files the calculator
+        accepts back, and reading some of the others (the system file
+        NspireLogs.zip) makes the calculator stop answering.
+
+        Returns:
+            {"files": n, "folders": n, "bytes": n, "skipped": [paths]}
+        """
+        remote_root = _normalize_path(remote_root)
+        folders, all_files = self._collect_tree(remote_root)
+        files = [(rel, size) for rel, size in all_files if rel.lower().endswith('.tns')]
+        skipped = [_join(remote_root, rel) for rel, _ in all_files
+                   if not rel.lower().endswith('.tns')]
+        total_bytes = sum(size for _, size in files)
+
+        tmp_path = zip_path + ".part"
+        done_bytes = 0
+        try:
+            with zipfile.ZipFile(tmp_path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.comment = BACKUP_COMMENT
+                for folder in folders:
+                    archive.writestr(folder + '/', b'')
+                for num, (rel, size) in enumerate(files, 1):
+                    remote = _join(remote_root, rel)
+                    base = done_bytes
+                    if progress_callback:
+                        progress_callback(remote, num, len(files), base, total_bytes)
+
+                    def file_progress(read, remote=remote, num=num, base=base):
+                        if progress_callback:
+                            progress_callback(remote, num, len(files), base + read, total_bytes)
+
+                    data = self.read_file(remote, progress_callback=file_progress)
+                    archive.writestr(rel, data)
+                    done_bytes += len(data)
+            os.replace(tmp_path, zip_path)
+        except BaseException:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+        return {"files": len(files), "folders": len(folders), "bytes": done_bytes,
+                "skipped": skipped}
+
+    @staticmethod
+    def inspect_backup(zip_path: str) -> Dict:
+        """Check a backup archive and describe its contents.
+
+        Raises NspireError when the file is not a valid archive or contains
+        names that would be unsafe on the calculator (e.g. "..").
+
+        Returns:
+            {"folders": [rel...], "files": [(rel, size)...], "bytes": n}
+            with parents listed before their children.
+        """
+        try:
+            archive = zipfile.ZipFile(zip_path)
+        except (OSError, zipfile.BadZipFile) as e:
+            raise NspireError(f"Not a valid backup archive: {e}")
+        folders: List[str] = []
+        files: List[Tuple[str, int]] = []
+        with archive:
+            for entry in archive.infolist():
+                parts = [p for p in entry.filename.replace('\\', '/').split('/') if p]
+                if not parts:
+                    continue
+                for part in parts:
+                    check_local_name(part)
+                rel = '/'.join(parts)
+                # Folders implied by the file paths, also when not stored
+                for depth in range(1, len(parts) if not entry.is_dir() else len(parts) + 1):
+                    folder = '/'.join(parts[:depth])
+                    if folder not in folders:
+                        folders.append(folder)
+                if not entry.is_dir():
+                    files.append((rel, entry.file_size))
+        folders.sort(key=lambda f: f.count('/'))
+        return {"folders": folders, "files": files,
+                "bytes": sum(size for _, size in files)}
+
+    def restore_from_zip(self, zip_path: str, remote_root: str = "/",
+                         progress_callback: Optional[Callable[[str, int, int, int, int], None]] = None
+                         ) -> List[str]:
+        """Copy the contents of a backup archive to the calculator.
+
+        Folders are created when missing and files with the same name are
+        replaced; other items on the calculator are left untouched.  Files
+        that the calculator refuses to store (it only accepts .tns files)
+        are skipped.
+
+        Raises NspireError before writing anything when the calculator does
+        not have enough free space.
+
+        Returns:
+            Relative paths of the skipped files.
+        """
+        remote_root = _normalize_path(remote_root)
+        contents = self.inspect_backup(zip_path)
+
+        # Space needed: replaced files give their space back
+        needed = 0
+        for rel, size in contents["files"]:
+            try:
+                with self._lock:
+                    existing = self._get_handle().attr(_join(remote_root, rel))
+                old = 0 if existing.is_dir else existing.size
+            except NotFoundError:
+                old = 0
+            needed += max(0, size - old)
+        info = self.get_info()
+        if info is not None and needed > info["free_storage"]:
+            raise NspireError(
+                f"Not enough free space on the calculator: {needed} bytes needed, "
+                f"{info['free_storage']} available")
+
+        if remote_root != '/':
+            self._ensure_dir(remote_root)
+        for folder in contents["folders"]:
+            self._ensure_dir(_join(remote_root, folder))
+
+        skipped = []
+        total = len(contents["files"])
+        done_bytes = 0
+        with zipfile.ZipFile(zip_path) as archive:
+            names = {'/'.join(p for p in e.filename.replace('\\', '/').split('/') if p): e
+                     for e in archive.infolist() if not e.is_dir()}
+            for num, (rel, size) in enumerate(contents["files"], 1):
+                remote = _join(remote_root, rel)
+                base = done_bytes
+                if progress_callback:
+                    progress_callback(remote, num, total, base, contents["bytes"])
+
+                def file_progress(written, remote=remote, num=num, base=base):
+                    if progress_callback:
+                        progress_callback(remote, num, total, base + written, contents["bytes"])
+
+                data = archive.read(names[rel])
+                try:
+                    self.write_file(remote, data, progress_callback=file_progress)
+                except WriteRejectedError:
+                    skipped.append(rel)
+                done_bytes += size
+        return skipped
 
     def create_dir(self, path: str):
         """Create a directory on the calculator"""
@@ -536,6 +761,8 @@ class NspireDevice:
 
     def _copy_file_data(self, src: str, dest: str):
         """Copy a file without checking the destination."""
+        if is_protected_file(src):
+            raise ProtectedFileError(src)
         try:
             with self._lock:
                 self._get_handle().copy_file(src, dest)

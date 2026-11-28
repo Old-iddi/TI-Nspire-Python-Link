@@ -11,6 +11,8 @@ offline/
 ├── README-OFFLINE.md
 ├── README-OFFLINE-it.md
 └── libraries/          ← put downloaded libraries here (.whl files)
+    ├── copykitten-2.1.0-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+    ├── pillow-13.0.0-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
     ├── pyusb-1.3.1-py3-none-any.whl
     └── tkinterdnd2-0.5.0-py3-none-any.whl
 ```

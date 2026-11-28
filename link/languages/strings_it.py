@@ -189,3 +189,139 @@ DEVICE_REQUIRES_DRIVERS = (
 CONNECTED_TO = "Connesso a {name}"
 FAILED_OPEN_DEVICE = "Impossibile aprire il dispositivo"
 DEVICE_ENTRY = "{name} (Bus {bus}, Ind {addr}){drivers}"
+
+# Elenco file – colonna data di modifica
+DATE = "Modificato"
+
+# CalculatorInfo – batteria, backup e ripristino
+BATTERY_LABEL = "Batteria: —"
+BATTERY_VALUE = "Batteria: {status}"
+BATTERY_OK = "OK"
+BATTERY_LOW = "scarica"
+BATTERY_POWERED = "alimentazione esterna"
+BATTERY_UNKNOWN = "non disponibile"
+BATTERY_CHARGING = "{status} (in carica)"
+BACKUP = "Backup…"
+RESTORE = "Ripristina…"
+BACKUP_TITLE = "Backup della calcolatrice"
+SAVE_BACKUP_AS = "Salva il backup della calcolatrice come"
+FILETYPE_ZIP = "Archivio ZIP"
+BACKING_UP = "Backup della calcolatrice in corso"
+BACKUP_DONE = (
+    "Backup completato!\n\n"
+    "{files} file e {folders} cartelle sono stati salvati in:\n{path}"
+)
+BACKUP_SKIPPED = (
+    "\n\nNon sono stati inclusi {count} file di sistema, che la calcolatrice "
+    "non permette di ripristinare:\n{files}"
+)
+PROTECTED_FILE = (
+    "«{names}» è un file di sistema della calcolatrice e non può essere "
+    "scaricato né copiato: leggerlo fa smettere di rispondere la calcolatrice, "
+    "che andrebbe poi riavviata."
+)
+PROTECTED_SKIPPED = (
+    "\n\n«{names}» non è stato scaricato: è un file di sistema che non si può "
+    "leggere senza bloccare la calcolatrice."
+)
+BACKUP_FAILED = "Non è stato possibile completare il backup: {msg}\n\nNessun file di backup è stato creato."
+RESTORE_TITLE = "Ripristina un backup"
+SELECT_BACKUP = "Scegli il backup da ripristinare"
+INVALID_BACKUP = "Questo file non sembra un backup valido:\n{msg}"
+RESTORE_EMPTY = "Questo backup è vuoto: non c'è nulla da ripristinare."
+RESTORE_CONFIRM = (
+    "Vuoi ripristinare questo backup sulla calcolatrice?\n\n{path}\n"
+    "{files} file, {folders} cartelle, {size}\n\n"
+    "I file con lo stesso nome sulla calcolatrice verranno sostituiti; "
+    "tutto il resto rimarrà com'è."
+)
+RESTORING = "Ripristino del backup in corso"
+RESTORE_DONE = "Backup ripristinato!\n\n{count} file copiati sulla calcolatrice."
+RESTORE_FAILED = "Non è stato possibile ripristinare il backup: {msg}"
+
+# Pannello schermata – diretta, registrazione, salvataggio rapido, appunti
+SCREEN_OPTIONS = "⚙ Opzioni"
+LIVE_START = "▶ Diretta"
+LIVE_STOP = "■ Ferma diretta"
+RECORD_START = "● Registra"
+RECORD_STOP = "■ Ferma registrazione"
+LIVE_STATUS = "In diretta · {fps:.1f} fotogrammi/s"
+RECORDING_STATUS = "● REC {time} · {fps:.1f} fotogrammi/s"
+LIVE_STOPPED = "La diretta si è interrotta: {msg}"
+SCREENSHOT_SAVED_AS = "Salvata come {name}"
+COPIED_TO_CLIPBOARD = "Copiata negli appunti"
+SAVED_AND_COPIED = "Salvata come {name} e copiata negli appunti"
+SCREENSHOT_NOT_SAVED = "Schermata non salvata"
+CLIPBOARD_TOOL_MISSING = (
+    "Per copiare le schermate negli appunti serve la libreria «{tool}», "
+    "che però non è ancora installata.\n\nPuoi installarla con:\n"
+    "{command}"
+)
+CLIPBOARD_FAILED = "Non è stato possibile copiare la schermata negli appunti: {msg}"
+QS_FOLDER_MISSING_TITLE = "Cartella non trovata"
+QS_FOLDER_MISSING = (
+    "La cartella per le tue schermate non esiste ancora:\n{folder}\n\n"
+    "Vuoi crearla adesso?"
+)
+QS_FOLDER_CREATE_FAILED = "Non è stato possibile creare la cartella:\n{folder}\n\n{msg}"
+QS_NOT_A_FOLDER = (
+    "Questo percorso indica un file, non una cartella:\n{folder}\n\n"
+    "Scegli una cartella nelle opzioni delle schermate."
+)
+QS_NO_FOLDER = "Scegli la cartella in cui salvare le tue schermate."
+QS_EMPTY_NAME = "Scrivi un nome per i file delle schermate."
+QS_INVALID_NAME = (
+    "«{name}» non può essere usato come nome di file.\n"
+    "Evita questi caratteri: {chars}"
+)
+FILE_EXISTS_TITLE = "File già presente"
+FILE_EXISTS = (
+    "In questa cartella c'è già un file chiamato «{name}».\n\n"
+    "Cosa vuoi fare?"
+)
+REPLACE_FILE = "Sostituiscilo"
+KEEP_BOTH = "Salva come «{name}»"
+
+# Finestra opzioni schermate e registrazione
+SCREEN_OPTIONS_TITLE = "Opzioni schermate e registrazione"
+IMAGE_SECTION = "Schermate"
+IMAGE_FORMAT = "Formato:"
+JPEG_QUALITY = "Qualità:"
+PNG_COMPRESSION = "Compressione:"
+PERCENT_VALUE = "{value}%"
+PNG_COMPRESSION_VALUE = "{value} (0 = più veloce, 9 = file più piccolo)"
+JPEG_NEEDS_PILLOW = "Il formato JPG richiede la libreria Pillow (pip install Pillow)."
+AFTER_CAPTURE = "Dopo ogni cattura"
+COPY_TO_CLIPBOARD = "Copia negli appunti"
+QUICK_SAVE = "Salva automaticamente (salvataggio rapido)"
+QS_FOLDER = "Cartella:"
+BROWSE = "Sfoglia…"
+QS_NAME = "Nome file:"
+QS_NAME_HINT = "Se esiste già un file con questo nome, ti verrà chiesto cosa fare."
+CHOOSE_FOLDER = "Scegli la cartella per le tue schermate"
+RECORDING_SECTION = "Registrazione della diretta"
+VIDEO_FORMAT = "Formato video:"
+RECORD_MICROPHONE = "Registra anche il microfono"
+MICROPHONE = "Microfono:"
+MIC_DEFAULT = "Predefinito di sistema"
+MIC_VOLUME = "Volume:"
+VOLUME_VALUE = "{value} dB"
+OK = "OK"
+SETTINGS_SAVE_FAILED = "Non è stato possibile salvare le opzioni: {msg}"
+
+# Registrazione
+SAVE_RECORDING_AS = "Salva la registrazione come"
+FILETYPE_MP4 = "Video MP4"
+FILETYPE_MKV = "Video MKV"
+FFMPEG_MISSING = (
+    "Per registrare serve ffmpeg, che non è ancora installato.\n\n"
+    "Su Linux puoi installarlo con:\nsudo apt install ffmpeg\n\n"
+    "Su Windows e macOS scaricalo da ffmpeg.org e assicurati che sia "
+    "nel PATH."
+)
+RECORDING_FAILED = "Non è stato possibile avviare la registrazione: {msg}"
+RECORDING_ERROR = (
+    "Qualcosa è andato storto durante la registrazione: {msg}\n\n"
+    "Il video potrebbe essere incompleto:\n{path}"
+)
+RECORDING_SAVED = "Registrazione salvata:\n{path}"

@@ -5,11 +5,18 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 import os
 import threading
+import time
 from typing import Callable, Optional, List, Dict, Tuple
 
 from .usb_device import (DeviceManager, DeviceInfo, NspireDevice, NoDeviceError,
-                         ProtocolTimeoutError, WriteRejectedError, check_local_name)
+                         ProtocolTimeoutError, WriteRejectedError, check_local_name,
+                         is_protected_file)
 from .languages import i18n
+from . import clipboard
+from .live_view import LiveView
+from .recorder import FfmpegMissing, Recorder, RecorderError, ffmpeg_path, list_microphones
+from .screenshot import IMAGE_EXTENSIONS, Screen, has_jpeg_support
+from .settings import MIC_VOLUME_MAX_DB, MIC_VOLUME_MIN_DB, Settings
 
 
 def _t(key: str, **kwargs) -> str:
@@ -23,6 +30,33 @@ def _t(key: str, **kwargs) -> str:
 # collector may destroy them in a worker thread that is just starting, while
 # the Tk thread waits for it in Thread.start(): the two threads then wait for
 # each other forever and the whole GUI freezes.
+
+
+# Calculator dates before this are not real: models without a battery-backed
+# clock (e.g. the CX) count the seconds since they were switched on.
+_FIRST_VALID_DATE = 946684800  # 2000-01-01
+
+
+def _format_calc_date(timestamp: int) -> str:
+    """Modification date as shown in the file list ("—" when unknown).
+
+    The calculator stores the time of its own clock, so it is shown as is
+    (no time zone conversion).
+    """
+    if not timestamp or timestamp < _FIRST_VALID_DATE:
+        return "—"
+    try:
+        return time.strftime('%Y-%m-%d %H:%M', time.gmtime(timestamp))
+    except (OverflowError, OSError, ValueError):
+        return "—"
+
+
+def _format_bytes(size: float) -> str:
+    for unit in ['B', 'KB', 'MB', 'GB']:
+        if size < 1024.0:
+            return f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{size:.1f} TB"
 
 
 def _grab_set(w) -> None:
@@ -295,14 +329,16 @@ class FileBrowser:
 
         self.file_list = ttk.Treeview(
             list_frame,
-            columns=('size',),
+            columns=('size', 'date'),
             show='tree headings',
             selectmode='extended'
         )
         self.file_list.heading('#0', text=_t('NAME'))
         self.file_list.heading('size', text=_t('SIZE'))
-        self.file_list.column('#0', width=350, anchor=tk.W)
-        self.file_list.column('size', width=120, anchor=tk.E)
+        self.file_list.heading('date', text=_t('DATE'))
+        self.file_list.column('#0', width=330, anchor=tk.W)
+        self.file_list.column('size', width=100, anchor=tk.E)
+        self.file_list.column('date', width=130, anchor=tk.CENTER)
         self.file_list['show'] = 'tree headings'
 
         scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL,
@@ -549,7 +585,7 @@ class FileBrowser:
     def _ctx_copy(self, fi: Dict):
         """Context-menu Copy: pick destination and copy this item."""
         path = self._get_item_path(fi)
-        if not path:
+        if not path or not self._check_copy_allowed([fi]):
             return
         name = fi.get('name', path.split('/')[-1])
         dest = calc_folder_dialog.show(
@@ -587,6 +623,8 @@ class FileBrowser:
             return
         if not self.device or not self.device.is_open:
             messagebox.showerror(_t('ERROR'), _t('DEVICE_NOT_CONNECTED_MSG'))
+            return
+        if not self._download_allowed([(path, fi)]):
             return
         dest_dir = filedialog.askdirectory(title=_t('SELECT_DOWNLOAD_FOLDER'))
         if not dest_dir:
@@ -829,7 +867,7 @@ class FileBrowser:
                     item_id = self.file_list.insert(
                         '', tk.END,
                         text=display_name,
-                        values=(size_str,),
+                        values=(size_str, _format_calc_date(file_info.get('date', 0))),
                         tags=(str(id(file_info)), item_path)
                     )
 
@@ -1261,6 +1299,123 @@ class FileBrowser:
 
         threading.Thread(target=upload, daemon=True).start()
 
+    # -----------------------------------------------------------------------
+    # Backup and restore of the whole calculator
+    # -----------------------------------------------------------------------
+
+    def backup_calculator(self):
+        """Save every file and folder of the calculator into a ZIP archive."""
+        if not self.device or not self.device.is_open:
+            messagebox.showerror(_t('ERROR'), _t('DEVICE_NOT_CONNECTED_MSG'))
+            return
+        name = time.strftime('TI-Nspire-backup-%Y-%m-%d_%H-%M.zip')
+        path = filedialog.asksaveasfilename(
+            title=_t('SAVE_BACKUP_AS'), initialfile=name, defaultextension='.zip',
+            filetypes=[(_t('FILETYPE_ZIP'), '*.zip')])
+        if not path:
+            return
+
+        window, current_label, progress_bar, stop_animation = \
+            self._make_transfer_window(_t('BACKUP_TITLE'), _t('BACKING_UP'))
+        state = {'label': '', 'pct': 0.0}
+
+        def render(st):
+            current_label.config(text=st['label'])
+            progress_bar.configure(value=st['pct'])
+
+        self._poll_progress(window, state, render)
+
+        def progress(current, num, total, done, total_bytes):
+            state['label'] = _t('FILE_PROGRESS', num=num, total=total,
+                                filename=current.rsplit('/', 1)[-1])
+            if total_bytes:
+                state['pct'] = min(done / total_bytes * 100, 100)
+
+        def backup():
+            try:
+                summary = self.device.backup_to_zip(path, progress_callback=progress)
+                msg = _t('BACKUP_DONE', files=summary['files'],
+                         folders=summary['folders'], path=path)
+                if summary['skipped']:
+                    shown = summary['skipped'][:10]
+                    if len(summary['skipped']) > 10:
+                        shown.append('…')
+                    msg += _t('BACKUP_SKIPPED', count=len(summary['skipped']),
+                              files='\n'.join(shown))
+                self._finish_transfer(window, stop_animation,
+                                      lambda: messagebox.showinfo(_t('SUCCESS'), msg),
+                                      refresh=False)
+            except Exception as e:
+                err = str(e)
+                self._finish_transfer(window, stop_animation,
+                                      lambda: messagebox.showerror(
+                                          _t('ERROR'), _t('BACKUP_FAILED', msg=err)),
+                                      refresh=False)
+
+        threading.Thread(target=backup, daemon=True).start()
+
+    def restore_backup(self):
+        """Copy the contents of a backup archive back to the calculator."""
+        if not self.device or not self.device.is_open:
+            messagebox.showerror(_t('ERROR'), _t('DEVICE_NOT_CONNECTED_MSG'))
+            return
+        path = filedialog.askopenfilename(
+            title=_t('SELECT_BACKUP'),
+            filetypes=[(_t('FILETYPE_ZIP'), '*.zip'), (_t('FILETYPE_ALL'), '*.*')])
+        if not path:
+            return
+        try:
+            contents = NspireDevice.inspect_backup(path)
+        except Exception as e:
+            messagebox.showerror(_t('ERROR'), _t('INVALID_BACKUP', msg=str(e)))
+            return
+        if not contents['files'] and not contents['folders']:
+            messagebox.showinfo(_t('INFO'), _t('RESTORE_EMPTY'))
+            return
+        if not messagebox.askyesno(
+                _t('RESTORE_TITLE'),
+                _t('RESTORE_CONFIRM', path=path, files=len(contents['files']),
+                   folders=len(contents['folders']),
+                   size=_format_bytes(contents['bytes']))):
+            return
+
+        window, current_label, progress_bar, stop_animation = \
+            self._make_transfer_window(_t('RESTORE_TITLE'), _t('RESTORING'))
+        state = {'label': '', 'pct': 0.0}
+
+        def render(st):
+            current_label.config(text=st['label'])
+            progress_bar.configure(value=st['pct'])
+
+        self._poll_progress(window, state, render)
+
+        def progress(current, num, total, done, total_bytes):
+            state['label'] = _t('FILE_PROGRESS', num=num, total=total,
+                                filename=current.rsplit('/', 1)[-1])
+            if total_bytes:
+                state['pct'] = min(done / total_bytes * 100, 100)
+
+        def restore():
+            try:
+                skipped = self.device.restore_from_zip(path, progress_callback=progress)
+                msg = _t('RESTORE_DONE', count=len(contents['files']) - len(skipped))
+                if skipped:
+                    names = [p.rsplit('/', 1)[-1] for p in skipped[:10]]
+                    if len(skipped) > 10:
+                        names.append('…')
+                    msg += "\n\n" + _t('FILES_SKIPPED', count=len(skipped),
+                                       names='\n'.join(names))
+                self._finish_transfer(window, stop_animation,
+                                      lambda: messagebox.showinfo(_t('SUCCESS'), msg))
+            except Exception as e:
+                err = str(e)
+                # Refresh anyway: part of the backup may have been restored
+                self._finish_transfer(window, stop_animation,
+                                      lambda: messagebox.showerror(
+                                          _t('ERROR'), _t('RESTORE_FAILED', msg=err)))
+
+        threading.Thread(target=restore, daemon=True).start()
+
     def _make_transfer_window(self, title: str, status_text: str):
         """Modal progress window used by uploads and downloads."""
         window = tk.Toplevel(self.parent)
@@ -1329,6 +1484,20 @@ class FileBrowser:
     # Download (unified)
     # -----------------------------------------------------------------------
 
+    @staticmethod
+    def _split_protected(items, path_of):
+        """Separate the calculator system files that must not be read
+        (see usb_device.PROTECTED_FILES) from the other items."""
+        allowed, protected = [], []
+        for item in items:
+            fi = item[1]
+            path = path_of(item)
+            if not fi.get('is_dir', False) and is_protected_file(path):
+                protected.append(path.rsplit('/', 1)[-1])
+            else:
+                allowed.append(item)
+        return allowed, protected
+
     def download_selected(self):
         """Download everything selected in the treeview (files + folders)."""
         selection = self.file_list.selection()
@@ -1350,17 +1519,29 @@ class FileBrowser:
             messagebox.showerror(_t('ERROR'), _t('DEVICE_NOT_CONNECTED_MSG'))
             return
 
-        dest_dir = filedialog.askdirectory(title=_t('SELECT_DOWNLOAD_FOLDER'))
-        if not dest_dir:
-            return
-
         items = []
         for fi in saved_selection:
             p = self._get_item_path(fi)
             if p:
                 items.append((p, fi))
+        if not self._download_allowed(items):
+            return
+
+        dest_dir = filedialog.askdirectory(title=_t('SELECT_DOWNLOAD_FOLDER'))
+        if not dest_dir:
+            return
 
         self._run_download_items(items, dest_dir)
+
+    def _download_allowed(self, items: List[Tuple[str, Dict]]) -> bool:
+        """False (after explaining why) when only protected files are chosen;
+        protected files among others are skipped by _run_download_items."""
+        allowed, protected = self._split_protected(items, lambda item: item[0])
+        if protected and not allowed:
+            messagebox.showwarning(_t('WARNING'),
+                                   _t('PROTECTED_FILE', names=', '.join(protected)))
+            return False
+        return True
 
     def download_folder(self):
         """Backward-compatible shim → delegates to download_selected."""
@@ -1369,9 +1550,15 @@ class FileBrowser:
     def _run_download_items(self, items: List[Tuple[str, Dict]],
                             dest_dir: str):
         """Download a list of (path, file_info) to dest_dir."""
+        items, protected = self._split_protected(items, lambda item: item[0])
+        if protected and not items:
+            messagebox.showwarning(_t('WARNING'),
+                                   _t('PROTECTED_FILE', names=', '.join(protected)))
+            return
         if not items:
             messagebox.showwarning(_t('WARNING'), _t('NOTHING_TO_DOWNLOAD'))
             return
+        note = (_t('PROTECTED_SKIPPED', names=', '.join(protected)) if protected else '')
 
         n_total = len(items)
         window, current_label, progress_bar, stop_animation = \
@@ -1412,7 +1599,7 @@ class FileBrowser:
                 self._finish_transfer(
                     window, stop_animation,
                     lambda: messagebox.showinfo(
-                        _t('SUCCESS'), _t('ITEMS_DOWNLOADED', count=done)),
+                        _t('SUCCESS'), _t('ITEMS_DOWNLOADED', count=done) + note),
                     refresh=False)
             except Exception as e:
                 err = str(e)
@@ -1579,6 +1766,8 @@ class FileBrowser:
         if not selected:
             messagebox.showwarning(_t('WARNING'), _t('NO_ITEMS_SELECTED_DOT'))
             return
+        if not self._check_copy_allowed(selected):
+            return
 
         dest = calc_folder_dialog.show(
             self.parent, self.device,
@@ -1601,6 +1790,16 @@ class FileBrowser:
             triples.append((path, fi, dest_path))
 
         self._run_copy_items(triples, navigate_to=dest)
+
+    def _check_copy_allowed(self, selected: List[Dict]) -> bool:
+        """Refuse to copy calculator system files that must not be read."""
+        _, protected = self._split_protected(
+            [(None, fi) for fi in selected], lambda item: self._get_item_path(item[1]) or '')
+        if protected:
+            messagebox.showwarning(_t('WARNING'),
+                                   _t('PROTECTED_FILE', names=', '.join(protected)))
+            return False
+        return True
 
     def _run_copy_items(self, triples: List[Tuple[str, Dict, str]],
                         navigate_to: Optional[str] = None):
@@ -1913,7 +2112,8 @@ class CalculatorInfo:
     """Display calculator information"""
 
     def __init__(self, parent, device_manager: DeviceManager,
-                 device: NspireDevice):
+                 device: NspireDevice, on_backup: Optional[Callable[[], None]] = None,
+                 on_restore: Optional[Callable[[], None]] = None):
         self.parent = parent
         self.device_manager = device_manager
         self.device = device
@@ -1935,9 +2135,20 @@ class CalculatorInfo:
         self.ram_label = ttk.Label(self.frame, text=_t('RAM_LABEL'))
         self.ram_label.pack(pady=2)
 
-        self.refresh_btn = ttk.Button(self.frame, text=_t('REFRESH'),
+        self.battery_label = ttk.Label(self.frame, text=_t('BATTERY_LABEL'))
+        self.battery_label.pack(pady=2)
+
+        buttons = ttk.Frame(self.frame)
+        buttons.pack(pady=5)
+        self.refresh_btn = ttk.Button(buttons, text=_t('REFRESH'),
                                       command=self.refresh)
-        self.refresh_btn.pack(pady=5)
+        self.refresh_btn.pack(side=tk.LEFT, padx=2)
+        self.backup_btn = ttk.Button(buttons, text=_t('BACKUP'),
+                                     command=on_backup or (lambda: None))
+        self.backup_btn.pack(side=tk.LEFT, padx=2)
+        self.restore_btn = ttk.Button(buttons, text=_t('RESTORE'),
+                                      command=on_restore or (lambda: None))
+        self.restore_btn.pack(side=tk.LEFT, padx=2)
 
         # self.upload_os_btn = ttk.Button(self.frame, text="Upload OS",
         #                                 command=self.upload_os)
@@ -2011,21 +2222,25 @@ class CalculatorInfo:
                             used=self._format_size(used_r),
                             total=self._format_size(total_r))
                 )
+                self.battery_label.config(text=self._battery_text())
             except tk.TclError:
                 self._destroyed = True
         except Exception as e:
             print(f"Error updating info: {e}")
 
+    _BATTERY_TEXT = {'Ok': 'BATTERY_OK', 'Low': 'BATTERY_LOW',
+                     'Powered': 'BATTERY_POWERED'}
+
+    def _battery_text(self) -> str:
+        """Battery line. The calculator only reports a status (OK, low,
+        external power), not a percentage; some models report nothing."""
+        status = _t(self._BATTERY_TEXT.get(self.info.get('battery'), 'BATTERY_UNKNOWN'))
+        if self.info.get('is_charging'):
+            status = _t('BATTERY_CHARGING', status=status)
+        return _t('BATTERY_VALUE', status=status)
+
     def _format_size(self, size: int) -> str:
-        for unit in ['B', 'KB', 'MB', 'GB']:
-            if size < 1024.0:
-                return f"{size:.1f} {unit}"
-            size /= 1024.0
-        return f"{size:.1f} TB"
-
-
-
-
+        return _format_bytes(size)
 
     # ATTUALMENTE NON USATA (NON TESTATA!)
     def upload_os(self):
@@ -2067,99 +2282,780 @@ class CalculatorInfo:
 # ScreenshotPanel
 # ---------------------------------------------------------------------------
 
-class ScreenshotPanel:
-    """Show the current screenshot and save the original capture on demand."""
+class ScreenSession:
+    """Screenshots, live view and recording of the device in use.
 
-    def __init__(self, parent, device: NspireDevice, png: Optional[bytes] = None,
-                 on_capture: Optional[Callable[[bytes], None]] = None):
-        """png: capture to show at once (e.g. after a language change).
-        on_capture: called with every new capture."""
+    Owned by MainWindow, it outlives the panels (which are rebuilt, e.g.
+    when the language changes), so a recording is not interrupted.
+    Workers never call Tk: messages for the user are queued and shown by
+    the panel from the Tk thread.
+    """
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.device: Optional[NspireDevice] = None
+        self.live: Optional[LiveView] = None
+        self.recorder: Optional[Recorder] = None
+        self.last_screen: Optional[Screen] = None
+        self.busy = False            # a recording is starting or stopping
+        self._messages: List[Tuple[str, str]] = []
+        self._lock = threading.Lock()
+
+    def post(self, kind: str, text: str):
+        """Queue a message ('info' or 'error') for the Tk thread."""
+        with self._lock:
+            self._messages.append((kind, text))
+
+    def take_messages(self) -> List[Tuple[str, str]]:
+        with self._lock:
+            messages, self._messages = self._messages, []
+        return messages
+
+    def set_device(self, device: Optional[NspireDevice]):
+        """Called when the device in use changes or is reopened."""
+        self.stop_all()
+        if device is not self.device:
+            self.last_screen = None
         self.device = device
-        self._on_capture = on_capture
-        self._png: Optional[bytes] = None
+
+    @property
+    def live_running(self) -> bool:
+        return self.live is not None and self.live.running
+
+    @property
+    def recording(self) -> bool:
+        return self.recorder is not None and self.recorder.running
+
+    def start_live(self):
+        if self.live_running or not self.device:
+            return
+        self.live = LiveView(self.device.capture_screen)
+        self.live.start()
+
+    def latest_frame(self) -> Optional[Screen]:
+        return self.live.latest()[1] if self.live else None
+
+    def stop_live(self):
+        """Stop the live view (and the recording, which needs it)."""
+        if self.recorder is not None:
+            self.stop_recording()
+        if self.live is not None:
+            self.live.stop()
+
+    def start_recording(self, path: str, record_format: Optional[str] = None):
+        """Start the live view if needed, then the recorder (worker thread)."""
+        settings = self.settings
+        record_format = record_format or settings.get('record_format')
+        microphone = settings.get('microphone') if settings.get('record_microphone') else None
+        self.start_live()
+        deadline = time.monotonic() + 15
+        while self.latest_frame() is None:
+            if not self.live_running or time.monotonic() > deadline:
+                raise RecorderError(self.live.error if self.live and self.live.error
+                                    else "no image from the calculator")
+            time.sleep(0.05)
+        recorder = Recorder(path, record_format, self.latest_frame,
+                            microphone=microphone,
+                            volume_db=settings.get('microphone_volume_db'))
+        recorder.start()
+        self.recorder = recorder
+
+    def stop_recording(self) -> Optional[str]:
+        """Finish the video file; returns an error message or None."""
+        recorder, self.recorder = self.recorder, None
+        if recorder is None:
+            return None
+        error = recorder.stop()
+        if error:
+            self.post('error', _t('RECORDING_ERROR', msg=error, path=recorder.path))
+        else:
+            self.post('info', _t('RECORDING_SAVED', path=recorder.path))
+        return error
+
+    def stop_all(self):
+        self.stop_live()
+
+
+class ChoiceDialog:
+    """Modal question with one button per choice (replaced in the tests)."""
+
+    def ask(self, parent, title: str, message: str,
+            choices: List[Tuple[str, str]]) -> Optional[str]:
+        """Return the key of the chosen button, None if the window is closed."""
+        result = {'key': None}
+        dlg = tk.Toplevel(parent)
+        dlg.title(title)
+        dlg.transient(parent.winfo_toplevel())
+        dlg.resizable(False, False)
+        ttk.Label(dlg, text=message, wraplength=420, justify=tk.LEFT).pack(
+            padx=15, pady=(15, 10), anchor=tk.W)
+        buttons = ttk.Frame(dlg)
+        buttons.pack(padx=10, pady=(0, 12), anchor=tk.E)
+
+        def choose(key):
+            result['key'] = key
+            dlg.destroy()
+
+        for i, (key, label) in enumerate(choices):
+            btn = ttk.Button(buttons, text=label, command=lambda k=key: choose(k))
+            btn.pack(side=tk.LEFT, padx=3)
+            if i == 0:
+                btn.focus_set()
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        dlg.bind('<Escape>', lambda e: dlg.destroy())
+        dlg.update_idletasks()
+        top = parent.winfo_toplevel()
+        x = top.winfo_rootx() + (top.winfo_width() - dlg.winfo_reqwidth()) // 2
+        y = top.winfo_rooty() + (top.winfo_height() - dlg.winfo_reqheight()) // 3
+        dlg.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        _grab_set(dlg)
+        dlg.wait_window()
+        return result['key']
+
+
+choice_dialog = ChoiceDialog()
+
+# Characters not allowed in file names (Windows forbids the most)
+INVALID_FILE_NAME_CHARS = '\\/:*?"<>|'
+
+
+def clean_file_name(name: str) -> str:
+    """Validate a screenshot base name; raise ValueError(message) if invalid.
+
+    An image extension typed by the user is removed: the format chosen in
+    the options decides it.
+    """
+    name = name.strip()
+    root, ext = os.path.splitext(name)
+    if ext.lower() in ('.png', '.jpg', '.jpeg'):
+        name = root.strip()
+    elif name.lower() in ('.png', '.jpg', '.jpeg'):
+        name = ''  # only an extension
+    if not name:
+        raise ValueError(_t('QS_EMPTY_NAME'))
+    if any(c in INVALID_FILE_NAME_CHARS for c in name) or name in ('.', '..'):
+        raise ValueError(_t('QS_INVALID_NAME', name=name,
+                            chars=' '.join(INVALID_FILE_NAME_CHARS)))
+    return name
+
+
+def free_file_name(folder: str, name: str, ext: str) -> str:
+    """First "name (n)ext" (n = 2, 3, ...) that does not exist in folder."""
+    n = 2
+    while os.path.exists(os.path.join(folder, f"{name} ({n}){ext}")):
+        n += 1
+    return f"{name} ({n}){ext}"
+
+
+def _checkbutton(parent, text: str, selected: bool, command=None) -> ttk.Checkbutton:
+    """A ttk.Checkbutton without a Python tk variable (see the note at the
+    top of this module); read it with .instate(['selected'])."""
+    cb = ttk.Checkbutton(parent, text=text, command=command)
+    cb.state(['!alternate', 'selected' if selected else '!selected'])
+    return cb
+
+
+class ScreenOptionsDialog:
+    """Options for screenshots (format, clipboard, quick save) and recording."""
+
+    _FORMAT_LABELS = [('jpg', 'JPG'), ('png', 'PNG')]
+    _VIDEO_LABELS = [('mp4', 'MP4'), ('mkv', 'MKV')]
+
+    def __init__(self, parent, settings: Settings):
+        self.settings = settings
+        self.saved = False
+        self.dlg = tk.Toplevel(parent)
+        self.dlg.title(_t('SCREEN_OPTIONS_TITLE'))
+        self.dlg.transient(parent.winfo_toplevel())
+        self.dlg.resizable(False, False)
+        self.dlg.protocol("WM_DELETE_WINDOW", self._cancel)
+        body = ttk.Frame(self.dlg, padding=10)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        # ---- Screenshots -------------------------------------------------
+        image = ttk.LabelFrame(body, text=_t('IMAGE_SECTION'), padding=8)
+        image.pack(fill=tk.X)
+        image.columnconfigure(1, weight=1)
+        ttk.Label(image, text=_t('IMAGE_FORMAT')).grid(row=0, column=0, sticky=tk.W)
+        self.format_combo = ttk.Combobox(image, state='readonly', width=8,
+                                         values=[label for _, label in self._FORMAT_LABELS])
+        self.format_combo.current([k for k, _ in self._FORMAT_LABELS].index(
+            settings.get('image_format')))
+        self.format_combo.grid(row=0, column=1, sticky=tk.W, pady=2)
+        self.format_combo.bind('<<ComboboxSelected>>', lambda e: self._update_visibility())
+
+        self.quality_label = ttk.Label(image, text=_t('JPEG_QUALITY'))
+        self.quality_scale = ttk.Scale(image, from_=1, to=100, length=220,
+                                       command=lambda v: self._show_value(
+                                           self.quality_value, 'PERCENT_VALUE', v))
+        self.quality_value = ttk.Label(image, width=6)
+        self.quality_scale.set(settings.get('jpeg_quality'))
+        self.compression_label = ttk.Label(image, text=_t('PNG_COMPRESSION'))
+        self.compression_scale = ttk.Scale(image, from_=0, to=9, length=220,
+                                           command=lambda v: self._show_value(
+                                               self.compression_value,
+                                               'PNG_COMPRESSION_VALUE', v))
+        self.compression_value = ttk.Label(image)
+        self.compression_scale.set(settings.get('png_compression'))
+        self._show_value(self.quality_value, 'PERCENT_VALUE', settings.get('jpeg_quality'))
+        self._show_value(self.compression_value, 'PNG_COMPRESSION_VALUE',
+                         settings.get('png_compression'))
+        self.pillow_note = ttk.Label(image, text=_t('JPEG_NEEDS_PILLOW'), foreground='#b00000')
+
+        # ---- After each capture -----------------------------------------
+        after = ttk.LabelFrame(body, text=_t('AFTER_CAPTURE'), padding=8)
+        after.pack(fill=tk.X, pady=(8, 0))
+        self.clipboard_check = _checkbutton(after, _t('COPY_TO_CLIPBOARD'),
+                                            settings.get('copy_to_clipboard'))
+        self.clipboard_check.pack(anchor=tk.W)
+        self.quick_save_check = _checkbutton(after, _t('QUICK_SAVE'),
+                                             settings.get('quick_save'),
+                                             command=self._update_visibility)
+        self.quick_save_check.pack(anchor=tk.W)
+
+        self.quick_frame = ttk.Frame(after)
+        self.quick_frame.columnconfigure(1, weight=1)
+        ttk.Label(self.quick_frame, text=_t('QS_FOLDER')).grid(row=0, column=0, sticky=tk.W)
+        self.folder_entry = ttk.Entry(self.quick_frame, width=40)
+        self.folder_entry.insert(0, settings.get('quick_save_folder'))
+        self.folder_entry.grid(row=0, column=1, sticky=tk.EW, padx=4, pady=2)
+        self.browse_btn = ttk.Button(self.quick_frame, text=_t('BROWSE'),
+                                     command=self._browse)
+        self.browse_btn.grid(row=0, column=2, pady=2)
+        ttk.Label(self.quick_frame, text=_t('QS_NAME')).grid(row=1, column=0, sticky=tk.W)
+        self.name_entry = ttk.Entry(self.quick_frame, width=40)
+        self.name_entry.insert(0, settings.get('quick_save_name'))
+        self.name_entry.grid(row=1, column=1, sticky=tk.EW, padx=4, pady=2)
+        self.extension_label = ttk.Label(self.quick_frame, width=5)
+        self.extension_label.grid(row=1, column=2, sticky=tk.W)
+        ttk.Label(self.quick_frame, text=_t('QS_NAME_HINT'), font=('TkDefaultFont', 8),
+                  foreground='#555555').grid(row=2, column=1, columnspan=2, sticky=tk.W)
+
+        # ---- Recording -------------------------------------------------
+        record = ttk.LabelFrame(body, text=_t('RECORDING_SECTION'), padding=8)
+        record.pack(fill=tk.X, pady=(8, 0))
+        record.columnconfigure(1, weight=1)
+        ttk.Label(record, text=_t('VIDEO_FORMAT')).grid(row=0, column=0, sticky=tk.W)
+        self.video_combo = ttk.Combobox(record, state='readonly', width=8,
+                                        values=[label for _, label in self._VIDEO_LABELS])
+        self.video_combo.current([k for k, _ in self._VIDEO_LABELS].index(
+            settings.get('record_format')))
+        self.video_combo.grid(row=0, column=1, sticky=tk.W, pady=2)
+        self.mic_check = _checkbutton(record, _t('RECORD_MICROPHONE'),
+                                      settings.get('record_microphone'),
+                                      command=self._update_visibility)
+        self.mic_check.grid(row=1, column=0, columnspan=3, sticky=tk.W, pady=(4, 0))
+
+        self.mic_frame = ttk.Frame(record)
+        self.mic_frame.grid(row=2, column=0, columnspan=3, sticky=tk.EW)
+        self.mic_frame.columnconfigure(1, weight=1)
+        ttk.Label(self.mic_frame, text=_t('MICROPHONE')).grid(row=0, column=0, sticky=tk.W)
+        self.mic_combo = ttk.Combobox(self.mic_frame, state='readonly', width=36)
+        self.mic_combo.grid(row=0, column=1, sticky=tk.EW, padx=4, pady=2)
+        ttk.Button(self.mic_frame, text=_t('REFRESH'),
+                   command=self._load_microphones).grid(row=0, column=2, pady=2)
+        ttk.Label(self.mic_frame, text=_t('MIC_VOLUME')).grid(row=1, column=0, sticky=tk.W)
+        self.volume_scale = ttk.Scale(self.mic_frame, from_=MIC_VOLUME_MIN_DB,
+                                      to=MIC_VOLUME_MAX_DB, length=220,
+                                      command=lambda v: self._show_value(
+                                          self.volume_value, 'VOLUME_VALUE', v))
+        self.volume_scale.grid(row=1, column=1, sticky=tk.W, padx=4)
+        self.volume_value = ttk.Label(self.mic_frame, width=8)
+        self.volume_value.grid(row=1, column=2, sticky=tk.W)
+        self.volume_scale.set(settings.get('microphone_volume_db'))
+        self._show_value(self.volume_value, 'VOLUME_VALUE',
+                         settings.get('microphone_volume_db'))
+        self._microphones: List[Tuple[str, str]] = []
+        self._load_microphones(selected=settings.get('microphone'))
+
+        # ---- Buttons -----------------------------------------------------
+        buttons = ttk.Frame(body)
+        buttons.pack(fill=tk.X, pady=(10, 0))
+        ttk.Button(buttons, text=_t('OK'), command=self._ok).pack(side=tk.RIGHT, padx=2)
+        ttk.Button(buttons, text=_t('CANCEL'), command=self._cancel).pack(side=tk.RIGHT, padx=2)
+        self.dlg.bind('<Escape>', lambda e: self._cancel())
+
+        self._update_visibility()
+
+    # -- helpers ---------------------------------------------------------------
+
+    @staticmethod
+    def _show_value(label, key, value):
+        label.config(text=_t(key, value=int(round(float(value)))))
+
+    def _image_format(self) -> str:
+        return self._FORMAT_LABELS[max(self.format_combo.current(), 0)][0]
+
+    def _update_visibility(self):
+        jpeg = self._image_format() == 'jpg'
+        for widget in (self.quality_label, self.quality_scale, self.quality_value,
+                       self.compression_label, self.compression_scale,
+                       self.compression_value, self.pillow_note):
+            widget.grid_remove()
+        if jpeg:
+            self.quality_label.grid(row=1, column=0, sticky=tk.W)
+            self.quality_scale.grid(row=1, column=1, sticky=tk.W, pady=2)
+            self.quality_value.grid(row=1, column=2, sticky=tk.W)
+            if not has_jpeg_support():
+                self.pillow_note.grid(row=2, column=0, columnspan=3, sticky=tk.W)
+        else:
+            self.compression_label.grid(row=1, column=0, sticky=tk.W)
+            self.compression_scale.grid(row=1, column=1, sticky=tk.W, pady=2)
+            self.compression_value.grid(row=1, column=2, sticky=tk.W)
+        self.extension_label.config(text=IMAGE_EXTENSIONS[self._image_format()])
+        if self.quick_save_check.instate(['selected']):
+            self.quick_frame.pack(fill=tk.X, pady=(4, 0))
+        else:
+            self.quick_frame.pack_forget()
+        if self.mic_check.instate(['selected']):
+            self.mic_frame.grid()
+        else:
+            self.mic_frame.grid_remove()
+
+    def _load_microphones(self, selected: Optional[str] = None):
+        if selected is None:
+            index = self.mic_combo.current()
+            selected = self._microphones[index - 1][0] if index > 0 else ''
+        self._microphones = list_microphones()
+        self.mic_combo['values'] = [_t('MIC_DEFAULT')] + [d for _, d in self._microphones]
+        ids = [mic_id for mic_id, _ in self._microphones]
+        self.mic_combo.current(ids.index(selected) + 1 if selected in ids else 0)
+
+    def _browse(self):
+        current = os.path.expanduser(self.folder_entry.get().strip())
+        start = current
+        while start and not os.path.isdir(start):
+            parent = os.path.dirname(start)
+            start = parent if parent != start else ''
+        folder = filedialog.askdirectory(parent=self.dlg, title=_t('CHOOSE_FOLDER'),
+                                         initialdir=start or os.path.expanduser('~'),
+                                         mustexist=False)
+        if folder:
+            self.folder_entry.delete(0, tk.END)
+            self.folder_entry.insert(0, folder)
+
+    # -- result --------------------------------------------------------------------
+
+    def values(self) -> Dict:
+        index = self.mic_combo.current()
+        return {
+            'image_format': self._image_format(),
+            'jpeg_quality': int(round(float(self.quality_scale.get()))),
+            'png_compression': int(round(float(self.compression_scale.get()))),
+            'copy_to_clipboard': self.clipboard_check.instate(['selected']),
+            'quick_save': self.quick_save_check.instate(['selected']),
+            'quick_save_folder': self.folder_entry.get().strip(),
+            'quick_save_name': self.name_entry.get().strip(),
+            'record_format': self._VIDEO_LABELS[max(self.video_combo.current(), 0)][0],
+            'record_microphone': self.mic_check.instate(['selected']),
+            'microphone': self._microphones[index - 1][0] if index > 0 else '',
+            'microphone_volume_db': int(round(float(self.volume_scale.get()))),
+        }
+
+    def _ok(self):
+        values = self.values()
+        if values['quick_save']:
+            try:
+                values['quick_save_name'] = clean_file_name(values['quick_save_name'])
+            except ValueError as e:
+                messagebox.showerror(_t('ERROR'), str(e), parent=self.dlg)
+                return
+            if not check_screenshot_folder(values['quick_save_folder'], self.dlg):
+                return
+        try:
+            self.settings.update(values)
+            self.settings.save()
+        except (OSError, ValueError) as e:
+            messagebox.showerror(_t('ERROR'), _t('SETTINGS_SAVE_FAILED', msg=str(e)),
+                                 parent=self.dlg)
+            return
+        self.saved = True
+        self.dlg.destroy()
+
+    def _cancel(self):
+        self.dlg.destroy()
+
+    def show(self) -> bool:
+        """Wait until the dialog is closed; True if the options were saved."""
+        _grab_set(self.dlg)
+        self.dlg.wait_window()
+        return self.saved
+
+
+def check_screenshot_folder(folder: str, parent) -> bool:
+    """Make sure the screenshot folder exists, offering to create it."""
+    folder = os.path.expanduser(folder.strip())
+    if not folder:
+        messagebox.showerror(_t('ERROR'), _t('QS_NO_FOLDER'), parent=parent)
+        return False
+    if os.path.exists(folder) and not os.path.isdir(folder):
+        messagebox.showerror(_t('ERROR'), _t('QS_NOT_A_FOLDER', folder=folder), parent=parent)
+        return False
+    if not os.path.isdir(folder):
+        if not messagebox.askyesno(_t('QS_FOLDER_MISSING_TITLE'),
+                                   _t('QS_FOLDER_MISSING', folder=folder), parent=parent):
+            return False
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as e:
+            messagebox.showerror(_t('ERROR'),
+                                 _t('QS_FOLDER_CREATE_FAILED', folder=folder, msg=str(e)),
+                                 parent=parent)
+            return False
+    return True
+
+
+class ScreenshotPanel:
+    """Screenshot, live view and recording controls with a preview."""
+
+    POLL_MS = 100
+
+    def __init__(self, parent, session: ScreenSession):
+        self.session = session
+        self.device = session.device
         self._photo: Optional[tk.PhotoImage] = None
+        self._shown_frame = None
+        self._capturing = False
+        self._destroyed = False
         self.frame = ttk.LabelFrame(parent, text=_t('SCREENSHOT'))
         self.frame.bind('<Destroy>', self._on_destroy, add='+')
-        self._window = self.frame.winfo_toplevel()
 
-        actions = ttk.Frame(self.frame)
-        actions.pack(padx=5, pady=5)
-        self.capture_btn = ttk.Button(actions, text=_t('TAKE_SCREENSHOT'), command=self.capture)
+        row1 = ttk.Frame(self.frame)
+        row1.pack(padx=5, pady=(5, 2))
+        self.capture_btn = ttk.Button(row1, text=_t('TAKE_SCREENSHOT'), command=self.capture)
         self.capture_btn.pack(side=tk.LEFT, padx=2)
-        self.save_btn = ttk.Button(actions, text=_t('SAVE'), command=self.save, state=tk.DISABLED)
+        self.save_btn = ttk.Button(row1, text=_t('SAVE'), command=self.save, state=tk.DISABLED)
         self.save_btn.pack(side=tk.LEFT, padx=2)
+        self.options_btn = ttk.Button(row1, text=_t('SCREEN_OPTIONS'), command=self.open_options)
+        self.options_btn.pack(side=tk.LEFT, padx=2)
 
+        row2 = ttk.Frame(self.frame)
+        row2.pack(padx=5, pady=(0, 2))
+        self.live_btn = ttk.Button(row2, text=_t('LIVE_START'), command=self.toggle_live)
+        self.live_btn.pack(side=tk.LEFT, padx=2)
+        self.record_btn = ttk.Button(row2, text=_t('RECORD_START'), command=self.toggle_recording)
+        self.record_btn.pack(side=tk.LEFT, padx=2)
+
+        self.status_label = ttk.Label(self.frame, text="", font=('TkDefaultFont', 9),
+                                      wraplength=320, justify=tk.CENTER)
+        self.status_label.pack(padx=5)
         self.preview = ttk.Label(self.frame, anchor=tk.CENTER)
-        if png is not None:
-            try:
-                self._show_png(png)
-            except tk.TclError:
-                pass
+
+        if session.last_screen is not None:
+            self._show_screen(session.last_screen)
+        self._update_controls()
+        self._poll()
+
+    # -- display ---------------------------------------------------------------
+
+    @property
+    def _png(self) -> Optional[bytes]:
+        """PNG of the last capture (None before the first one)."""
+        screen = self.session.last_screen
+        return screen.to_png() if screen is not None else None
 
     def _on_destroy(self, event):
         if event.widget is not self.frame:
             return
+        self._destroyed = True
         # Release the image now, in the Tk thread: see the note at the top
         # of this module about Tk objects and threads.
         self._photo = None
 
-    def _show_png(self, png: bytes):
-        photo = tk.PhotoImage(master=self.frame, data=png, format='png')
+    def _show_screen(self, screen: Screen):
+        photo = tk.PhotoImage(master=self.frame, data=screen.to_ppm(), format='ppm')
         self.preview.configure(image=photo)
-        self.preview.pack(padx=5, pady=(0, 5))
+        if not self.preview.winfo_ismapped():
+            self.preview.pack(padx=5, pady=(2, 5))
         self._photo = photo
-        self._png = png
-        self.save_btn.configure(state=tk.NORMAL)
+
+    def _set_status(self, text: str):
+        self.status_label.config(text=text)
+
+    def _update_controls(self):
+        session = self.session
+        live = session.live_running
+        recording = session.recording
+        self.live_btn.config(text=_t('LIVE_STOP') if live else _t('LIVE_START'),
+                             state=tk.DISABLED if session.busy else tk.NORMAL)
+        self.record_btn.config(text=_t('RECORD_STOP') if recording else _t('RECORD_START'),
+                               state=tk.DISABLED if session.busy else tk.NORMAL)
+        self.capture_btn.config(state=tk.DISABLED if self._capturing else tk.NORMAL)
+        self.save_btn.config(state=tk.NORMAL if session.last_screen is not None
+                             else tk.DISABLED)
+
+    def _poll(self):
+        """Show live frames, status and the messages of the workers."""
+        if self._destroyed:
+            return
+        try:
+            session = self.session
+            if session.live is not None:
+                frame_id, screen = session.live.latest()
+                if screen is not None and frame_id != self._shown_frame and session.live_running:
+                    self._shown_frame = frame_id
+                    self._show_screen(screen)
+                if session.live.error and not session.live_running:
+                    error, session.live.error = session.live.error, None
+                    if session.recorder is not None:
+                        threading.Thread(target=session.stop_recording, daemon=True).start()
+                    self._set_status("")
+                    messagebox.showerror(_t('ERROR'), _t('LIVE_STOPPED', msg=error))
+            if session.recording:
+                elapsed = int(session.recorder.elapsed)
+                self._set_status(_t('RECORDING_STATUS',
+                                    time=f"{elapsed // 60:02d}:{elapsed % 60:02d}",
+                                    fps=session.live.fps() if session.live else 0))
+            elif session.live_running:
+                self._set_status(_t('LIVE_STATUS', fps=session.live.fps()))
+            self._update_controls()
+            for kind, text in session.take_messages():
+                if kind == 'error':
+                    messagebox.showerror(_t('ERROR'), text)
+                else:
+                    self._set_status(text.replace('\n', ' '))
+                    messagebox.showinfo(_t('SUCCESS'), text)
+            self.frame.after(self.POLL_MS, self._poll)
+        except tk.TclError:
+            self._destroyed = True
+
+    # -- screenshots ----------------------------------------------------------------
 
     def capture(self):
-        if not self.device.is_open:
+        session = self.session
+        if session.live_running:
+            screen = session.latest_frame()
+            if screen is not None:
+                self._after_capture(screen)
+                return
+        if not self.device or not self.device.is_open:
             messagebox.showerror(_t('ERROR'), _t('DEVICE_NOT_CONNECTED_MSG'), parent=self.frame)
             return
 
+        self._capturing = True
         self.capture_btn.configure(text=_t('CAPTURING_SCREENSHOT'), state=tk.DISABLED)
+        result = {}
 
         def capture_in_background():
             try:
-                png, error = self.device.capture_screenshot(), None
+                result['screen'] = self.device.capture_screen()
             except Exception as exc:
-                png, error = None, str(exc)
-            try:
-                self._window.after(0, self._show_capture, png, error)
-            except (tk.TclError, RuntimeError):
-                # The application may close while the USB read is in progress.
-                pass
+                result['error'] = str(exc) or type(exc).__name__
 
-        threading.Thread(target=capture_in_background, daemon=True).start()
+        worker = threading.Thread(target=capture_in_background, daemon=True)
+        worker.start()
 
-    def _show_capture(self, png: Optional[bytes], error: Optional[str]):
-        if not self.frame.winfo_exists():
-            return
-        self.capture_btn.configure(text=_t('TAKE_SCREENSHOT'), state=tk.NORMAL)
-        if error is None:
-            try:
-                self._show_png(png)
-                if self._on_capture:
-                    self._on_capture(png)
+        def wait():
+            if self._destroyed:
                 return
-            except tk.TclError as exc:
-                error = str(exc)
-        messagebox.showerror(_t('ERROR'), _t('SCREENSHOT_FAILED', msg=error), parent=self.frame)
+            if worker.is_alive():
+                self.frame.after(50, wait)
+                return
+            self._capturing = False
+            self.capture_btn.configure(text=_t('TAKE_SCREENSHOT'))
+            self._update_controls()
+            if 'error' in result:
+                messagebox.showerror(_t('ERROR'), _t('SCREENSHOT_FAILED', msg=result['error']),
+                                     parent=self.frame)
+            else:
+                self._after_capture(result['screen'])
+
+        wait()
+
+    def _after_capture(self, screen: Screen):
+        """Show the capture, then copy and/or save it as set in the options."""
+        session = self.session
+        settings = session.settings
+        session.last_screen = screen
+        try:
+            self._show_screen(screen)
+        except tk.TclError as exc:
+            messagebox.showerror(_t('ERROR'), _t('SCREENSHOT_FAILED', msg=str(exc)),
+                                 parent=self.frame)
+            return
+        self._update_controls()
+
+        copied = False
+        if settings.get('copy_to_clipboard'):
+            try:
+                clipboard.copy_image(screen)
+                copied = True
+            except clipboard.ClipboardToolMissing as exc:
+                messagebox.showwarning(_t('WARNING'), _t('CLIPBOARD_TOOL_MISSING',
+                                                         tool=exc.tool, command=exc.command),
+                                       parent=self.frame)
+            except clipboard.ClipboardError as exc:
+                messagebox.showerror(_t('ERROR'), _t('CLIPBOARD_FAILED', msg=str(exc)),
+                                     parent=self.frame)
+        saved_name = None
+        if settings.get('quick_save'):
+            saved_name = self.quick_save(screen)
+            if saved_name is None:
+                self._set_status(_t('SCREENSHOT_NOT_SAVED'))
+        if saved_name and copied:
+            self._set_status(_t('SAVED_AND_COPIED', name=saved_name))
+        elif saved_name:
+            self._set_status(_t('SCREENSHOT_SAVED_AS', name=saved_name))
+        elif copied:
+            self._set_status(_t('COPIED_TO_CLIPBOARD'))
+
+    def _encode(self, screen: Screen, image_format: str) -> Optional[bytes]:
+        settings = self.session.settings
+        try:
+            return screen.encode(image_format, settings.get('jpeg_quality'),
+                                 settings.get('png_compression'))
+        except (RuntimeError, ValueError) as exc:
+            messagebox.showerror(_t('ERROR'), _t('SCREENSHOT_SAVE_FAILED', msg=str(exc)),
+                                 parent=self.frame)
+            return None
+
+    def quick_save(self, screen: Screen) -> Optional[str]:
+        """Save without asking for a name; returns the file name or None."""
+        settings = self.session.settings
+        try:
+            name = clean_file_name(settings.get('quick_save_name'))
+        except ValueError as exc:
+            messagebox.showerror(_t('ERROR'), str(exc), parent=self.frame)
+            return None
+        folder = os.path.expanduser(settings.get('quick_save_folder').strip())
+        if not check_screenshot_folder(folder, self.frame):
+            return None
+        image_format = settings.get('image_format')
+        ext = IMAGE_EXTENSIONS[image_format]
+        file_name = name + ext
+        if os.path.exists(os.path.join(folder, file_name)):
+            alternative = free_file_name(folder, name, ext)
+            choice = choice_dialog.ask(
+                self.frame, _t('FILE_EXISTS_TITLE'), _t('FILE_EXISTS', name=file_name),
+                [('replace', _t('REPLACE_FILE')),
+                 ('keep', _t('KEEP_BOTH', name=alternative)),
+                 ('cancel', _t('CANCEL'))])
+            if choice == 'keep':
+                file_name = alternative
+            elif choice != 'replace':
+                return None
+        data = self._encode(screen, image_format)
+        if data is None:
+            return None
+        try:
+            with open(os.path.join(folder, file_name), 'wb') as output:
+                output.write(data)
+        except OSError as exc:
+            messagebox.showerror(_t('ERROR'), _t('SCREENSHOT_SAVE_FAILED', msg=str(exc)),
+                                 parent=self.frame)
+            return None
+        return file_name
 
     def save(self):
-        png = self._png
-        if png is None:
+        """Save the last capture choosing name and folder."""
+        screen = self.session.last_screen
+        if screen is None:
             return
+        settings = self.session.settings
+        image_format = settings.get('image_format')
+        ext = IMAGE_EXTENSIONS[image_format]
+        types = [('JPG', '*.jpg *.jpeg'), ('PNG', '*.png')]
+        if image_format == 'png':
+            types.reverse()
+        try:
+            initial = clean_file_name(settings.get('quick_save_name')) + ext
+        except ValueError:
+            initial = 'TI-Nspire' + ext
+        initialdir = os.path.expanduser(settings.get('quick_save_folder'))
         path = filedialog.asksaveasfilename(
-            parent=self.frame, title=_t('SAVE_SCREENSHOT'), initialfile='TI-Nspire.png',
-            defaultextension='.png', filetypes=[('PNG', '*.png')],
+            parent=self.frame, title=_t('SAVE_SCREENSHOT'), initialfile=initial,
+            initialdir=initialdir if os.path.isdir(initialdir) else None,
+            defaultextension=ext, filetypes=types,
         )
-        if path:
+        if not path:
+            return
+        chosen = os.path.splitext(path)[1].lower()
+        if chosen in ('.jpg', '.jpeg'):
+            image_format = 'jpg'
+        elif chosen == '.png':
+            image_format = 'png'
+        data = self._encode(screen, image_format)
+        if data is None:
+            return
+        try:
+            with open(path, 'wb') as output:
+                output.write(data)
+        except OSError as exc:
+            messagebox.showerror(_t('ERROR'), _t('SCREENSHOT_SAVE_FAILED', msg=str(exc)),
+                                 parent=self.frame)
+            return
+        self._set_status(_t('SCREENSHOT_SAVED_AS', name=os.path.basename(path)))
+
+    def open_options(self):
+        ScreenOptionsDialog(self.frame, self.session.settings).show()
+
+    # -- live view and recording ------------------------------------------------
+
+    def toggle_live(self):
+        session = self.session
+        if session.live_running:
+            self._run_busy(session.stop_live)
+            self._set_status("")
+            return
+        if not self.device or not self.device.is_open:
+            messagebox.showerror(_t('ERROR'), _t('DEVICE_NOT_CONNECTED_MSG'), parent=self.frame)
+            return
+        session.start_live()
+        self._update_controls()
+
+    def _run_busy(self, work):
+        """Run work() in a worker thread with the live/record buttons disabled."""
+        session = self.session
+        session.busy = True
+        self._update_controls()
+
+        def run():
             try:
-                with open(path, 'wb') as output:
-                    output.write(png)
-            except OSError as exc:
-                messagebox.showerror(_t('ERROR'), _t('SCREENSHOT_SAVE_FAILED', msg=str(exc)),
-                                     parent=self.frame)
+                work()
+            finally:
+                session.busy = False
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def toggle_recording(self):
+        session = self.session
+        if session.recording:
+            self._run_busy(session.stop_recording)
+            return
+        if not self.device or not self.device.is_open:
+            messagebox.showerror(_t('ERROR'), _t('DEVICE_NOT_CONNECTED_MSG'), parent=self.frame)
+            return
+        if ffmpeg_path() is None:
+            messagebox.showerror(_t('ERROR'), _t('FFMPEG_MISSING'), parent=self.frame)
+            return
+        record_format = session.settings.get('record_format')
+        types = [(_t('FILETYPE_MP4'), '*.mp4'), (_t('FILETYPE_MKV'), '*.mkv')]
+        if record_format == 'mkv':
+            types.reverse()
+        initialdir = os.path.expanduser(session.settings.get('quick_save_folder'))
+        path = filedialog.asksaveasfilename(
+            parent=self.frame, title=_t('SAVE_RECORDING_AS'),
+            initialfile=time.strftime(f'TI-Nspire-%Y-%m-%d_%H-%M-%S.{record_format}'),
+            initialdir=initialdir if os.path.isdir(initialdir) else None,
+            defaultextension='.' + record_format, filetypes=types)
+        if not path:
+            return
+        # The extension typed in the dialog decides the format
+        chosen = os.path.splitext(path)[1].lower()
+        if chosen in ('.mp4', '.mkv'):
+            record_format = chosen[1:]
+        else:
+            path += '.' + record_format
+
+        def start():
+            try:
+                session.start_recording(path, record_format)
+            except FfmpegMissing:
+                session.post('error', _t('FFMPEG_MISSING'))
+            except Exception as exc:
+                session.post('error', _t('RECORDING_FAILED', msg=str(exc)))
+
+        self._run_busy(start)
 
 
 # ---------------------------------------------------------------------------
@@ -2180,13 +3076,14 @@ class MainWindow:
         else:
             self.root = tk.Tk()
         self.root.title(_t('APP_TITLE'))
-        self.root.geometry("1000x700")
+        self.root.geometry("1000x760")
 
         self.device_manager = DeviceManager()
         self.current_device: Optional[NspireDevice] = None
-        # Last screenshot of the device in use, shown again when the panel is
-        # rebuilt (language change)
-        self._last_screenshot: Optional[bytes] = None
+        self.settings = Settings()
+        # Screenshots, live view and recording: kept across panel rebuilds
+        self.screen_session = ScreenSession(self.settings)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.devices: Dict[Tuple[int, int], DeviceInfo] = {}
         self._lang_codes = list(self._LANG_DISPLAY.keys())
 
@@ -2304,8 +3201,8 @@ class MainWindow:
         else:
             if self.current_device:
                 # The calculator was unplugged: clear its panels
+                self.screen_session.set_device(None)
                 self.current_device = None
-                self._last_screenshot = None
                 self._update_ui()
             self.status_bar.config(text=_t('NO_DEVICES_FOUND'))
 
@@ -2333,10 +3230,11 @@ class MainWindow:
             # calculator's USB link and rebuild the UI for nothing
             self.status_bar.config(text=self._connected_status(dev_info))
             return
+        if device is not self.current_device or force_reopen:
+            # Stop the live view first: it would reopen the device
+            self.screen_session.set_device(device)
         if self.current_device and (self.current_device is not device or force_reopen):
             self.current_device.close()
-        if device is not self.current_device:
-            self._last_screenshot = None
         self.current_device = device
         if not self.current_device:
             self.status_bar.config(text=_t('DEVICE_NOT_FOUND'))
@@ -2358,20 +3256,17 @@ class MainWindow:
         if not self.current_device:
             return
         self.calc_info = CalculatorInfo(
-            self.calc_info_frame, self.device_manager, self.current_device)
+            self.calc_info_frame, self.device_manager, self.current_device,
+            on_backup=lambda: self.file_browser.backup_calculator(),
+            on_restore=lambda: self.file_browser.restore_backup())
         self.calc_info.frame.pack(fill=tk.X)
-        self.screenshot_panel = ScreenshotPanel(
-            self.calc_info_frame, self.current_device, png=self._last_screenshot,
-            on_capture=self._remember_screenshot)
-        self.screenshot_panel.frame.pack(fill=tk.X, pady=(10, 0))
+        self.screenshot_panel = ScreenshotPanel(self.calc_info_frame, self.screen_session)
+        self.screenshot_panel.frame.pack(fill=tk.X, pady=(8, 0))
         self.file_browser = FileBrowser(
             self.file_browser_frame, self.device_manager, self.current_device,
             on_storage_change=self.calc_info.refresh)
         self.file_browser.frame.pack(fill=tk.BOTH, expand=True)
         self.file_browser.refresh()
-
-    def _remember_screenshot(self, png: bytes):
-        self._last_screenshot = png
 
     def _on_device_change(self, event_type: str, bus: int, addr: int):
         self.root.after(0, self._enumerate_devices)
@@ -2380,6 +3275,13 @@ class MainWindow:
         if not self.current_device or not self.current_device.is_open:
             self._enumerate_devices()
         self.root.after(10000, self._periodic_refresh)
+
+    def _on_close(self):
+        # Finish a recording properly instead of leaving a broken video
+        try:
+            self.screen_session.stop_all()
+        finally:
+            self.root.destroy()
 
     def run(self):
         self.root.mainloop()

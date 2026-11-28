@@ -12,7 +12,7 @@ from enum import IntEnum
 import usb.core
 import usb.util
 
-from .screenshot import encode_png
+from .screenshot import Screen, decode_screen
 
 logger = logging.getLogger(__name__)  # The logger is created using the module's name
 
@@ -341,6 +341,10 @@ class Handle:
         self.device_sid = DEVICE_SID_INIT
         self.seq = 1
         self.connected = False
+        # Set when a transfer timed out or failed: the conversation with the
+        # calculator is out of step and must not be continued (sending more
+        # commands on it made the calculator drop off the USB bus).
+        self.broken = False
         self.ENDPOINT_OUT = 0x01
         self.ENDPOINT_IN = 0x81
         self._out_max_packet = 64
@@ -425,7 +429,8 @@ class Handle:
             # pyusb maps libusb errors to the platform's errno values
             if e.errno == errno.ENODEV:
                 raise NoDeviceError("Device disconnected")
-            elif e.errno == errno.ETIMEDOUT:
+            self.broken = True
+            if e.errno == errno.ETIMEDOUT:
                 raise ProtocolTimeoutError("Operation timed out")
             raise ProtocolError(f"Write failed: {e}")
     
@@ -440,7 +445,8 @@ class Handle:
         except usb.core.USBError as e:
             if e.errno == errno.ENODEV:
                 raise NoDeviceError("Device disconnected")
-            elif e.errno == errno.ETIMEDOUT:
+            self.broken = True
+            if e.errno == errno.ETIMEDOUT:
                 raise ProtocolTimeoutError("Operation timed out")
             raise ProtocolError(f"Read failed: {e}")
 
@@ -819,6 +825,10 @@ class Handle:
     
     def capture_screenshot(self) -> bytes:
         """Capture the current calculator screen and return a PNG."""
+        return self.capture_screen().to_png()
+
+    def capture_screen(self) -> Screen:
+        """Capture the current calculator screen and return its pixels."""
         self._initialize()
         if self.connected:
             self._service_disconnect()
@@ -850,7 +860,7 @@ class Handle:
             self._service_disconnect()
 
         try:
-            return encode_png(width, height, bpp, compressed)
+            return decode_screen(width, height, bpp, compressed)
         except ValueError as error:
             raise ProtocolError(str(error)) from error
 

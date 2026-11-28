@@ -18,6 +18,8 @@ A further advantage of writing the application in **Python** is that it can run 
 - **Create new folders** on the calculator
 - **Multi-select operations** for batch work
 - **Automatic directory size calculation** in the file list
+- **Modification date** column (see the note below)
+- **Backup** of the whole calculator to a `.zip` archive and **restore** from it (buttons in the calculator panel). The restore asks for confirmation, checks the free space first and replaces only the files with the same name, leaving everything else untouched. Only `.tns` files are saved: they are the only files the calculator accepts back. System files such as `NspireLogs.zip` are left out and listed at the end
 
 ### Drag and drop
 When [tkinterdnd2](https://github.com/pmgagne/tkinterdnd2) is installed (included in `requirements.txt`):
@@ -29,8 +31,20 @@ When [tkinterdnd2](https://github.com/pmgagne/tkinterdnd2) is installed (include
 - Automatic USB device detection with hot-plug monitoring
 - Works with classic TI-Nspire models (Clickpad, Touchpad, CX, CX CAS)
 - **CX II / CX II CAS** supported through the additional NNSE USB transport layer (as in libnspire's `cx2.cpp`)
-- **Screenshot** of the calculator screen, with preview and PNG export
-- Displays calculator name, OS version, storage usage, and RAM usage
+- Displays calculator name, OS version, storage usage, RAM usage and battery status. The calculator only reports a status (OK, low, external power), not a percentage; some models, such as the CX, report nothing
+
+Calculators without a clock (CX, CX CAS) count dates from when they were switched on, so their dates are meaningless and shown as "—".
+
+### Screenshots, live view and recording
+- **Screenshot** of the calculator screen, with preview, saved as **JPG** (default, quality 80%) or **PNG**. Quality and compression can be set in **⚙ Options**
+- **Copy to clipboard** after each capture (optional). See the note below
+- **Quick save** (optional): each capture is saved without questions in a folder and with a name chosen in the options. The folder can be typed or picked with **Browse…**, and both are remembered for the next sessions. If the folder does not exist, the program offers to create it. If the file already exists, you can replace it, keep both (`name (2).jpg`) or cancel
+- **Live view** of the calculator screen (about 2–3 frames per second over USB on the CX). File operations keep working during the live view
+- **Recording** of the live view to **MP4** or **MKV**, video only by default. The microphone can be recorded too: choose it in the options and lower its volume if needed (from 0 dB down to −40 dB)
+
+> **Note on the clipboard.** Images are copied with the Python library [copykitten](https://pypi.org/project/copykitten/), installed with the other dependencies, so no program of the operating system is needed on Windows, macOS or Linux (X11). On Linux the clipboard content normally belongs to the program that copied it and disappears when that program is closed. To avoid this, the copy leaves a small background process that keeps the image available even after TI-Nspire Python Link is closed. The process ends by itself as soon as something else is copied. Only if the library cannot be used (for example in a Wayland session without X11 support), `wl-copy` or `xclip` are used when installed.
+
+The options are saved in `~/.config/ti-nspire-python-link/settings.json` (`%APPDATA%\ti-nspire-python-link` on Windows).
 
 ### Robust file operations
 The TI-Nspire USB protocol has practical limits on real hardware (for example, native copy commands fail above 32 KiB, and empty directories must be deleted before removing a folder). TI-Nspire Python Link detects these cases and applies transparent fallbacks: read/write for large files, recursive delete and copy built from simpler commands.
@@ -61,7 +75,12 @@ All models use Texas Instruments vendor ID `0x0451`.
 - Python packages listed in `requirements.txt`:
   - `pyusb` - USB communication
   - `tkinterdnd2` - drag-and-drop support in the GUI
+  - `Pillow` - JPG screenshots (PNG works without it)
+  - `copykitten` - copying screenshots to the clipboard
 - **tkinter** - install the `python3-tk` system package if it is not already available
+- Optional:
+  - **ffmpeg** - needed only to record the live view
+  - **wl-clipboard** or **xclip** - only for the clipboard on Linux, when copykitten cannot be used (e.g. Wayland without X11 support)
 
 ### System packages
 
@@ -69,6 +88,8 @@ All models use Texas Instruments vendor ID `0x0451`.
 ```bash
 sudo apt-get update
 sudo apt-get install python3-venv python3-pip python3-tk libusb-1.0-0-dev
+# optional: recording
+sudo apt-get install ffmpeg
 ```
 
 ---
@@ -166,7 +187,11 @@ ti-nspire-python-link/
 │   ├── gui.py                    Tkinter GUI
 │   ├── usb_device.py             Device manager and high-level file API
 │   ├── protocol.py               USB protocol implementation
-│   ├── screenshot.py             Screen capture decoding to PNG
+│   ├── screenshot.py             Screen capture decoding, PNG/JPG encoding
+│   ├── live_view.py              Continuous screen capture
+│   ├── recorder.py               Live view recording with ffmpeg
+│   ├── clipboard.py              Copying images to the clipboard
+│   ├── settings.py               Saved options
 │   ├── languages/                UI strings (English, Italian)
 │   └── debug_config.py           Debug logging setup (set DEBUG=1)
 └── requirements.txt
@@ -179,6 +204,7 @@ ti-nspire-python-link/
 The test suites in `test/` are plain `unittest` scripts. The device and GUI suites need the calculator connected via USB and only touch the `/_devtest`, `/_devtest2`, `/_guitest` and `/_guitest2` folders on it:
 ```bash
 python test/test_protocol_offline.py   # no calculator needed
+python test/test_features_offline.py   # no calculator needed
 python test/test_device_ops.py
 python test/test_gui_ops.py            # opens the GUI
 ```
@@ -218,6 +244,9 @@ This will show:
 | No devices found | Verify the USB cable and udev rules; try unplugging and replugging the calculator |
 | Device detected but cannot open | Check udev permissions; log out and back in after creating the rule file |
 | Drag-and-drop not working | Reinstall dependencies: `pip install -r requirements.txt` |
+| "JPG needs the Pillow library" | `pip install -r requirements.txt`, or choose PNG in ⚙ Options |
+| Recording not available | Install `ffmpeg` |
+| Clipboard copy not available | `pip install -r requirements.txt`; on Wayland without X11 support install `wl-clipboard` |
 
 
 ---

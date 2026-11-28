@@ -18,6 +18,8 @@ Un ulteriore vantaggio dello sviluppo dell'applicazione in **Python** è la poss
 - **Creazione di nuove cartelle** sulla calcolatrice
 - **Operazioni con selezione multipla** per lavori in batch
 - **Calcolo automatico della dimensione delle directory** nell'elenco file
+- Colonna con la **data di modifica** (vedi la nota più sotto)
+- **Backup** dell'intera calcolatrice in un archivio `.zip` e **ripristino** da esso (pulsanti nel pannello della calcolatrice). Il ripristino chiede conferma, controlla prima lo spazio libero e sostituisce solo i file con lo stesso nome, lasciando intatto tutto il resto. Vengono salvati solo i file `.tns`, gli unici che la calcolatrice accetta indietro. I file di sistema come `NspireLogs.zip` vengono esclusi ed elencati alla fine
 
 ### Trascinamento (drag and drop)
 Quando [tkinterdnd2](https://github.com/pmgagne/tkinterdnd2) è installato (incluso in `requirements.txt`):
@@ -29,8 +31,20 @@ Quando [tkinterdnd2](https://github.com/pmgagne/tkinterdnd2) è installato (incl
 - Rilevamento automatico del dispositivo USB con monitoraggio hot-plug
 - Compatibile con i modelli TI-Nspire classici (Clickpad, Touchpad, CX, CX CAS)
 - Supporto alle **CX II / CX II CAS** tramite il livello di trasporto USB aggiuntivo NNSE (come in `cx2.cpp` di libnspire)
-- **Screenshot** dello schermo della calcolatrice, con anteprima ed esportazione in PNG
-- Visualizzazione del nome della calcolatrice, versione del sistema operativo, utilizzo dello storage e della RAM
+- Visualizzazione del nome della calcolatrice, versione del sistema operativo, utilizzo dello storage e della RAM e stato della batteria. La calcolatrice comunica solo uno stato (OK, scarica, alimentazione esterna), non una percentuale; alcuni modelli, come la CX, non comunicano nulla
+
+Le calcolatrici senza orologio (CX, CX CAS) contano le date dall'accensione: per loro le date non hanno significato e vengono mostrate come "—".
+
+### Screenshot, diretta e registrazione
+- **Screenshot** dello schermo della calcolatrice, con anteprima, salvati in **JPG** (predefinito, qualità 80%) o **PNG**. Qualità e compressione si impostano in **⚙ Opzioni**
+- **Copia negli appunti** dopo ogni cattura (facoltativa). Vedi la nota più sotto
+- **Salvataggio rapido** (facoltativo): ogni cattura viene salvata senza domande in una cartella e con un nome scelti nelle opzioni. La cartella si può scrivere o scegliere con **Sfoglia…**, ed entrambi vengono ricordati per le sessioni successive. Se la cartella non esiste, il programma propone di crearla. Se il file esiste già, puoi sostituirlo, tenerli entrambi (`nome (2).jpg`) o annullare
+- **Diretta** dello schermo della calcolatrice (circa 2–3 fotogrammi al secondo via USB sulla CX). Le operazioni sui file continuano a funzionare durante la diretta
+- **Registrazione** della diretta in **MP4** o **MKV**, di default solo video. Si può registrare anche il microfono: sceglilo nelle opzioni e, se serve, abbassane il volume (da 0 dB fino a −40 dB)
+
+> **Nota sugli appunti.** Le immagini vengono copiate con la libreria Python [copykitten](https://pypi.org/project/copykitten/), installata insieme alle altre dipendenze: così non serve nessun programma del sistema operativo, su Windows, macOS e Linux (X11). Su Linux il contenuto degli appunti normalmente appartiene al programma che l'ha copiato e sparisce quando quel programma viene chiuso. Per evitarlo, la copia lascia un piccolo processo in background che mantiene l'immagine disponibile anche dopo la chiusura di TI-Nspire Python Link. Il processo termina da solo appena si copia qualcos'altro. Solo se la libreria non si può usare (per esempio in una sessione Wayland senza supporto X11) vengono usati `wl-copy` o `xclip`, se installati.
+
+Le opzioni vengono salvate in `~/.config/ti-nspire-python-link/settings.json` (`%APPDATA%\ti-nspire-python-link` su Windows).
 
 ### Operazioni sui file affidabili
 Il protocollo USB della TI-Nspire ha limiti pratici sull'hardware reale (ad esempio, i comandi di copia nativi falliscono oltre 32 KiB e le directory vuote devono essere eliminate prima di rimuovere una cartella). TI-Nspire Python Link rileva questi casi e applica fallback trasparenti: lettura/scrittura per file di grandi dimensioni, eliminazione e copia ricorsive costruite a partire da comandi più semplici.
@@ -61,7 +75,12 @@ Tutti i modelli utilizzano il vendor ID Texas Instruments `0x0451`.
 - Pacchetti Python elencati in `requirements.txt`:
   - `pyusb` - comunicazione USB
   - `tkinterdnd2` - supporto drag-and-drop nell'interfaccia grafica
+  - `Pillow` - screenshot in JPG (il PNG funziona anche senza)
+  - `copykitten` - copia degli screenshot negli appunti
 - **tkinter** - installare il pacchetto di sistema `python3-tk` se non è già disponibile
+- Facoltativi:
+  - **ffmpeg** - serve solo per registrare la diretta
+  - **wl-clipboard** o **xclip** - solo per gli appunti su Linux, quando copykitten non si può usare (es. Wayland senza supporto X11)
 
 ### Pacchetti di sistema
 
@@ -69,6 +88,8 @@ Tutti i modelli utilizzano il vendor ID Texas Instruments `0x0451`.
 ```bash
 sudo apt-get update
 sudo apt-get install python3-venv python3-pip python3-tk libusb-1.0-0-dev
+# facoltativo: registrazione
+sudo apt-get install ffmpeg
 ```
 
 ---
@@ -166,7 +187,11 @@ ti-nspire-python-link/
 │   ├── gui.py                    GUI Tkinter
 │   ├── usb_device.py             Gestione dispositivo e API file di alto livello
 │   ├── protocol.py               Implementazione del protocollo USB
-│   ├── screenshot.py             Decodifica della schermata in PNG
+│   ├── screenshot.py             Decodifica della schermata, codifica PNG/JPG
+│   ├── live_view.py              Cattura continua dello schermo
+│   ├── recorder.py               Registrazione della diretta con ffmpeg
+│   ├── clipboard.py              Copia delle immagini negli appunti
+│   ├── settings.py               Opzioni salvate
 │   ├── languages/                Stringhe dell'interfaccia (inglese, italiano)
 │   └── debug_config.py           Configurazione del logging di debug (imposta DEBUG=1)
 └── requirements.txt
@@ -179,6 +204,7 @@ ti-nspire-python-link/
 Le suite di test in `test/` sono semplici script `unittest`. Quelle di dispositivo e GUI richiedono la calcolatrice collegata via USB e usano solo le cartelle `/_devtest`, `/_devtest2`, `/_guitest` e `/_guitest2`:
 ```bash
 python test/test_protocol_offline.py   # non serve la calcolatrice
+python test/test_features_offline.py   # non serve la calcolatrice
 python test/test_device_ops.py
 python test/test_gui_ops.py            # apre la GUI
 ```
@@ -218,6 +244,9 @@ Verranno mostrati:
 | No devices found | Controlla il cavo USB e le regole udev; prova a scollegare e ricollegare la calcolatrice |
 | Device detected but cannot open | Verifica i permessi udev; esci e accedi di nuovo dopo aver creato il file delle regole |
 | Drag-and-drop not working | Reinstalla le dipendenze: `pip install -r requirements.txt` |
+| "Il formato JPG richiede la libreria Pillow" | `pip install -r requirements.txt`, oppure scegli PNG in ⚙ Opzioni |
+| Registrazione non disponibile | Installa `ffmpeg` |
+| Copia negli appunti non disponibile | `pip install -r requirements.txt`; su Wayland senza supporto X11 installa `wl-clipboard` |
 
 
 ---
