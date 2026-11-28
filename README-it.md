@@ -14,25 +14,27 @@ Un ulteriore vantaggio dello sviluppo dell'applicazione in **Python** è la poss
 - **Esplorazione** del filesystem della calcolatrice con barra del percorso, navigazione indietro e aggiornamento
 - **Caricamento** di singoli file o intere cartelle dal computer
 - **Download** degli elementi o delle cartelle selezionate sul computer
-- **Copia**, **spostamento**, **aggiornamento del nome** ed **eliminazione** di file e directory
+- **Copia**, **spostamento**, **rinomina** ed **eliminazione** di file e directory (copia, spostamento e rinomina non sovrascrivono mai un elemento esistente; il caricamento chiede conferma prima di sostituire dei file)
 - **Creazione di nuove cartelle** sulla calcolatrice
 - **Operazioni con selezione multipla** per lavori in batch
 - **Calcolo automatico della dimensione delle directory** nell'elenco file
 
 ### Trascinamento (drag and drop)
 Quando [tkinterdnd2](https://github.com/pmgagne/tkinterdnd2) è installato (incluso in `requirements.txt`):
-- Trascina file o cartelle dal desktop alla dinestra del programma per caricarli
+- Trascina file o cartelle dal desktop alla finestra del programma per caricarli
 - Trascina elementi all'interno della gui per spostarli in un'altra cartella
 - Trascina elementi fuori dalla finestra dell'applicazione per scaricarli sul computer
 
 ### Supporto dispositivi
 - Rilevamento automatico del dispositivo USB con monitoraggio hot-plug
-- Compatibile con i modelli TI-Nspire classici (Clickpad, Touchpad, CX, CX CAS) e con **CX II / CX II CAS**
+- Compatibile con i modelli TI-Nspire classici (Clickpad, Touchpad, CX, CX CAS)
+- Le **CX II / CX II CAS** vengono rilevate ma **non sono ancora supportate**: richiedono un livello di trasporto USB aggiuntivo (implementato in `cx2.cpp` di libnspire) che questa applicazione non implementa
 - Visualizzazione del nome della calcolatrice, versione del sistema operativo, utilizzo dello storage e della RAM
-- Gestione trasparente delle differenze di protocollo tra i modelli classici e CX II
 
 ### Operazioni sui file affidabili
 Il protocollo USB della TI-Nspire ha limiti pratici sull'hardware reale (ad esempio, i comandi di copia nativi falliscono oltre 32 KiB e le directory vuote devono essere eliminate prima di rimuovere una cartella). TI-Nspire Python Link rileva questi casi e applica fallback trasparenti: lettura/scrittura per file di grandi dimensioni, eliminazione e copia ricorsive costruite a partire da comandi più semplici.
+
+La calcolatrice memorizza solo file `.tns`: gli altri file vengono rifiutati dalla calcolatrice stessa (caricando una cartella vengono saltati ed elencati al termine). Il suo file system non distingue maiuscole e minuscole: è comunque possibile rinominare un file cambiando solo maiuscole/minuscole.
 
 ### Lingue
 - L'interfaccia è disponibile in **inglese** (lingua predefinita) e **italiano**
@@ -45,7 +47,7 @@ Il protocollo USB della TI-Nspire ha limiti pratici sull'hardware reale (ad esem
 | Famiglia di modelli | USB Product ID |
 |---|---|
 | TI-Nspire (Clickpad, Touchpad, CX, CX CAS) | `0xE012` |
-| TI-Nspire CX II / CX II CAS | `0xE022` |
+| TI-Nspire CX II / CX II CAS (non ancora supportate) | `0xE022` |
 
 Tutti i modelli utilizzano il vendor ID Texas Instruments `0x0451`.
 
@@ -163,6 +165,7 @@ ti-nspire-python-link/
 │   ├── gui.py                    GUI Tkinter
 │   ├── usb_device.py             Gestione dispositivo e API file di alto livello
 │   ├── protocol.py               Implementazione del protocollo USB
+│   ├── languages/                Stringhe dell'interfaccia (inglese, italiano)
 │   └── debug_config.py           Configurazione del logging di debug (imposta DEBUG=1)
 └── requirements.txt
 ```
@@ -171,9 +174,11 @@ ti-nspire-python-link/
 
 ## Sviluppo
 
-Esegui la suite di test con:
+Le suite di test in `test/` sono semplici script `unittest`. Quelle di dispositivo e GUI richiedono la calcolatrice collegata via USB e usano solo le cartelle `/_devtest`, `/_devtest2`, `/_guitest` e `/_guitest2`:
 ```bash
-python -m pytest test/
+python test/test_protocol_offline.py   # non serve la calcolatrice
+python test/test_device_ops.py
+python test/test_gui_ops.py            # apre la GUI
 ```
 
 ---

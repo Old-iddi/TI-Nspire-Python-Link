@@ -65,6 +65,10 @@ RENAME_PROMPT = "Nuovo nome per {item_type}:\n(Attuale: {old_name})"
 NAME_NOT_CHANGED = "Il nome non è cambiato."
 FOLDER_NOT_EXISTS = "La cartella {path} non esiste"
 FAILED_LIST_FOLDER = "Impossibile elencare la cartella: {msg}"
+INVALID_NAME = (
+    "Nome non valido: '{name}'.\nI nomi non possono essere vuoti, '.' o '..' "
+    "e non possono contenere '/' o '\\'."
+)
 
 # FileBrowser – upload
 SELECT_FILE_UPLOAD = "Seleziona file da caricare"
@@ -77,9 +81,18 @@ FAILED_UPLOAD_FILE = "Impossibile caricare il file: {msg}"
 SELECT_FOLDER_UPLOAD = "Seleziona cartella da caricare"
 UPLOADING_FOLDER = "Caricamento cartella"
 UPLOADING_FOLDER_STATUS = "Caricamento cartella: {name}"
+UPLOADING_ITEMS = "Caricamento di {count} elemento/i…"
 FILE_PROGRESS = "File {num}/{total}: {filename}"
 FOLDER_UPLOADED = "Cartella caricata con successo\n{count} file caricati"
 FAILED_UPLOAD_FOLDER = "Impossibile caricare la cartella: {msg}"
+ITEMS_UPLOADED = "{count} file caricati con successo"
+FILES_SKIPPED = (
+    "{count} file ignorati: la calcolatrice accetta solo file .tns.\n{names}"
+)
+UPLOAD_OVERWRITE_CONFIRM = (
+    "Questi elementi esistono già sulla calcolatrice:\n{names}\n\n"
+    "I file con lo stesso nome verranno sovrascritti. Continuare?"
+)
 
 # FileBrowser – download
 NO_ITEMS_SELECTED = "Nessun elemento selezionato"
@@ -160,7 +173,11 @@ FOUND_DEVICES = "Trovati {count} dispositivo/i"
 NO_DEVICES_FOUND = "Nessun dispositivo trovato"
 DEVICE_NOT_FOUND = "Dispositivo non trovato"
 DRIVERS_NEEDED = " [Driver necessari]"
-DEVICE_REQUIRES_DRIVERS = "Il dispositivo richiede driver. Installare i driver WinUSB."
+DEVICE_REQUIRES_DRIVERS = (
+    "Impossibile accedere al dispositivo: su Linux controlla le regole udev "
+    "(vedi README), su Windows installa il driver WinUSB."
+)
 CONNECTED_TO = "Connesso a {name}"
 FAILED_OPEN_DEVICE = "Impossibile aprire il dispositivo"
+CX2_NOT_SUPPORTED = "I modelli CX II non sono ancora supportati: la comunicazione probabilmente non funzionerà"
 DEVICE_ENTRY = "{name} (Bus {bus}, Ind {addr}){drivers}"

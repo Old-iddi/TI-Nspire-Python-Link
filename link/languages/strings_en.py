@@ -63,8 +63,12 @@ MOVE_TO = "Move '{name}' to…"
 SELECT_DOWNLOAD_FOLDER = "Select download folder"
 RENAME_PROMPT = "New name for {item_type}:\n(Current: {old_name})"
 NAME_NOT_CHANGED = "The name has not changed."
-FOLDER_NOT_EXISTS = "Folder {path} does not exists"
+FOLDER_NOT_EXISTS = "Folder {path} does not exist"
 FAILED_LIST_FOLDER = "Failed to list folder: {msg}"
+INVALID_NAME = (
+    "Invalid name: '{name}'.\nNames cannot be empty, '.' or '..' "
+    "and cannot contain '/' or '\\'."
+)
 
 # FileBrowser – upload
 SELECT_FILE_UPLOAD = "Select file to upload"
@@ -77,9 +81,18 @@ FAILED_UPLOAD_FILE = "Failed to upload file: {msg}"
 SELECT_FOLDER_UPLOAD = "Select folder to upload"
 UPLOADING_FOLDER = "Uploading Folder"
 UPLOADING_FOLDER_STATUS = "Uploading folder: {name}"
+UPLOADING_ITEMS = "Uploading {count} item(s)…"
 FILE_PROGRESS = "File {num}/{total}: {filename}"
 FOLDER_UPLOADED = "Folder uploaded successfully\n{count} file(s) uploaded"
 FAILED_UPLOAD_FOLDER = "Failed to upload folder: {msg}"
+ITEMS_UPLOADED = "{count} file(s) uploaded successfully"
+FILES_SKIPPED = (
+    "{count} file(s) skipped: the calculator only accepts .tns files.\n{names}"
+)
+UPLOAD_OVERWRITE_CONFIRM = (
+    "These items already exist on the calculator:\n{names}\n\n"
+    "Files with the same name will be overwritten. Continue?"
+)
 
 # FileBrowser – download
 NO_ITEMS_SELECTED = "No items selected"
@@ -160,7 +173,11 @@ FOUND_DEVICES = "Found {count} device(s)"
 NO_DEVICES_FOUND = "No devices found"
 DEVICE_NOT_FOUND = "Device not found"
 DRIVERS_NEEDED = " [Drivers needed]"
-DEVICE_REQUIRES_DRIVERS = "Device requires drivers. Please install WinUSB drivers."
+DEVICE_REQUIRES_DRIVERS = (
+    "Cannot access the device: on Linux check the udev rules (see README), "
+    "on Windows install the WinUSB driver."
+)
 CONNECTED_TO = "Connected to {name}"
 FAILED_OPEN_DEVICE = "Failed to open device"
+CX2_NOT_SUPPORTED = "CX II models are not supported yet: communication will probably fail"
 DEVICE_ENTRY = "{name} (Bus {bus}, Addr {addr}){drivers}"

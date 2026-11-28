@@ -1,16 +1,45 @@
 """
 USB Device Management for TI-Nspire calculators
 """
+import os
 import usb.core
 import usb.util
 import threading
 import time
-import struct
 from typing import Optional, Dict, Tuple, List
 from dataclasses import dataclass
 
 # TI-Nspire USB Vendor ID and Product IDs
-from .protocol import VID, PID, PID_CX2, Handle, ProtocolError as NspireError, NoDeviceError, Info as NspireInfo, FileInfo as NspireFileInfo
+from .protocol import (VID, PID, PID_CX2, Handle, ProtocolError as NspireError, NoDeviceError,
+                       NotFoundError, WriteRejectedError, ProtocolTimeoutError,
+                       Info as NspireInfo, FileInfo as NspireFileInfo)
+
+
+def _normalize_path(path: str) -> str:
+    """Return path as an absolute calculator path without duplicate or trailing slashes."""
+    return '/' + '/'.join(part for part in path.split('/') if part)
+
+
+def _join(folder: str, name: str) -> str:
+    """Join a calculator folder path and an item name."""
+    return f"/{name}" if folder == '/' else f"{folder}/{name}"
+
+
+def _is_same_or_inside(path: str, folder: str) -> bool:
+    """True if path is folder itself or lies inside it.
+
+    The calculator's file system is case-insensitive, so is this check.
+    """
+    path, folder = path.lower(), folder.lower()
+    return path == folder or path.startswith(folder.rstrip('/') + '/')
+
+
+def check_local_name(name: str) -> str:
+    """Reject item names that would escape the local destination folder."""
+    if (not name or name in ('.', '..') or '/' in name or '\\' in name
+            or os.path.isabs(name) or os.path.splitdrive(name)[0]):
+        raise NspireError(f"Invalid file name: {name!r}")
+    return name
 
 
 @dataclass
@@ -26,15 +55,16 @@ class DeviceInfo:
 
 class NspireDevice:
     """Represents a TI-Nspire calculator device"""
-    
+
     def __init__(self, device: usb.core.Device, bus_number: int, address: int):
         self.device = device
         self.bus_number = bus_number
         self.address = address
         self.handle: Optional[Handle] = None
         self.is_open = False
-        self._lock = threading.Lock()
-        
+        # Re-entrant: open() is called while the lock is already held
+        self._lock = threading.RLock()
+
     def open(self) -> bool:
         """Open the device for communication"""
         with self._lock:
@@ -48,7 +78,7 @@ class NspireDevice:
                     except:
                         pass
                     self.handle = None
-                
+
                 # Create communication handle
                 self.handle = Handle(self.device)
                 self.handle._ensure_open()
@@ -59,7 +89,7 @@ class NspireDevice:
                 self.handle = None
                 self.is_open = False
                 return False
-    
+
     def close(self):
         """Close the device"""
         with self._lock:
@@ -70,18 +100,22 @@ class NspireDevice:
                     pass
                 self.handle = None
             self.is_open = False
-    
+
+    def _get_handle(self) -> Handle:
+        """Return the protocol handle, reopening the device if needed.
+
+        Must be called with self._lock held.
+        """
+        if not self.is_open or not self.handle:
+            if not self.open():
+                raise NspireError("Device not open")
+        return self.handle
+
     def get_info(self) -> Optional[Dict]:
         """Get calculator information"""
-        if not self.is_open or not self.handle:
-            # Try to reopen if closed
-            if not self.open():
-                return None
         try:
             with self._lock:
-                if not self.handle:
-                    return None
-                info = self.handle.info()
+                info = self._get_handle().info()
             return {
                 "name": info.name,
                 "id": info.id,
@@ -123,14 +157,13 @@ class NspireDevice:
             }
         except (NspireError, NoDeviceError) as e:
             print(f"Error getting info: {e}")
-            # Mark device as disconnected
-            self.is_open = False
-            self.handle = None
+            # Mark device as disconnected: the next operation reopens it
+            self.close()
             return None
         except Exception as e:
             print(f"Error getting info: {e}")
             return None
-    
+
     def get_device_name(self) -> str:
         """Get the device name"""
         try:
@@ -140,493 +173,410 @@ class NspireDevice:
         except:
             pass
         return "TI-Nspire"
-    
+
     def list_dir(self, path: str) -> List[Dict]:
         """List directory contents"""
-        if not self.is_open or not self.handle:
-            # Try to reopen if closed
-            if not self.open():
-                return []
-        
-        # Normalize path (remove double slashes)
-        path = path.replace('//', '/').rstrip('/') or '/'
-        
+        path = _normalize_path(path)
+
         try:
             with self._lock:
-                if not self.handle and not self.open():
-                    return []
-                files = self.handle.list_dir(path)
-                base_path = path.rstrip('/') or '/'
-                result = []
-                for f in files:
-                    file_path = f"{base_path}/{f.name}" if base_path != '/' else f"/{f.name}"
-                    result.append({
-                        "path": file_path,
-                        "name": f.name,
-                        "is_dir": f.is_dir,
-                        "date": f.date,
-                        "size": f.size
-                    })
-                return result
+                files = self._get_handle().list_dir(path)
+            return [{
+                "path": _join(path, f.name),
+                "name": f.name,
+                "is_dir": f.is_dir,
+                "date": f.date,
+                "size": f.size
+            } for f in files]
         except (NspireError, NoDeviceError):
             raise
         except Exception as e:
             raise NspireError(f"List directory failed: {e}")
-    
-    def get_file_size(self, path: str) -> int:
-        """Get file size from the calculator's file attributes."""
-        if not self.is_open or not self.handle:
-            if not self.open():
-                raise NspireError("Device not open")
-        
+
+    def exists(self, path: str) -> bool:
+        """Return True if path exists on the calculator (case-insensitive)."""
         try:
             with self._lock:
-                if not self.handle:
-                    raise NspireError("Device not open")
-                return self.handle.attr(path).size
+                self._get_handle().attr(_normalize_path(path))
+            return True
+        except NotFoundError:
+            return False
+        except (NspireError, NoDeviceError):
+            raise
+        except Exception as e:
+            raise NspireError(f"Get attributes failed: {e}")
+
+    def get_file_size(self, path: str) -> int:
+        """Get file size from the calculator's file attributes."""
+        try:
+            with self._lock:
+                return self._get_handle().attr(path).size
         except (NoDeviceError, NspireError):
             raise
         except Exception as e:
             raise NspireError(f"Get file size failed: {e}")
-    
+
     def read_file(self, path: str, progress_callback=None) -> bytes:
         """Read a file from the calculator"""
-        if not self.is_open or not self.handle:
-            # Try to reopen if closed
-            if not self.open():
-                raise NspireError("Device not open")
-        
         try:
             with self._lock:
-                if not self.handle and not self.open():
-                    raise NspireError("Device not open")
-                buffer_size = 10 * 1024 * 1024
-                buffer = bytearray(buffer_size)
-
-                def progress_wrapper(bytes_read: int):
-                    if progress_callback:
-                        progress_callback(bytes_read)
-
-                bytes_read = self.handle.read_file(path, buffer, progress_wrapper)
-                result = bytes(buffer[:bytes_read])
-            return result
+                return self._get_handle().read_file(path, progress_callback)
         except (NoDeviceError, NspireError):
             raise
         except Exception as e:
             raise NspireError(f"Read file failed: {e}")
-    
+
     def write_file(self, path: str, data: bytes, progress_callback=None):
-        """Write a file to the calculator"""
-        if not self.is_open or not self.handle:
-            # Try to reopen if closed
-            if not self.open():
-                raise NspireError("Device not open")
+        """Write a file to the calculator (an existing file is overwritten)"""
         try:
             with self._lock:
-                if not self.handle:
-                    raise NspireError("Device not open")
-                def progress_wrapper(bytes_written: int):
-                    if progress_callback:
-                        progress_callback(bytes_written)  # bytes written so far
-                
-                self.handle.write_file(path, data, progress_wrapper)
+                self._get_handle().write_file(path, data, progress_callback)
         except (NoDeviceError, NspireError):
             raise
         except Exception as e:
             raise NspireError(f"Write file failed: {e}")
-    
+
     def delete_file(self, path: str):
         """Delete a file from the calculator"""
-        if not self.is_open or not self.handle:
-            # Try to reopen if closed
-            if not self.open():
-                raise NspireError("Device not open")
-        
         try:
             with self._lock:
-                if not self.handle and not self.open():
-                    raise NspireError("Device not open")
-                self.handle.delete_file(path)
+                self._get_handle().delete_file(path)
         except (NoDeviceError, NspireError):
             raise
         except Exception as e:
             raise NspireError(f"Delete file failed: {e}")
-    
+
     def delete_dir(self, path: str, recursive: bool = True):
         """Delete a directory from the calculator"""
-        if not self.is_open or not self.handle:
-            if not self.open():
-                raise NspireError("Device not open")
-
-        path = path.replace('//', '/').rstrip('/') or '/'
+        path = _normalize_path(path)
+        if path == '/':
+            raise NspireError("The root directory cannot be deleted")
 
         if recursive:
             try:
                 contents = self.list_dir(path)
-            except NspireError as e:
-                if "does not exist" in str(e).lower() or "not found" in str(e).lower():
-                    return
-                raise
+            except NotFoundError:
+                return
 
-            files = [item for item in contents if not item.get('is_dir', False)]
-            dirs = [item for item in contents if item.get('is_dir', False)]
+            for item in contents:
+                if not item['is_dir']:
+                    self.delete_file(item['path'])
 
-            for item in files:
-                file_path = item.get('path') or f"{path}/{item.get('name', '')}"
-                self.delete_file(file_path)
-
-            for item in dirs:
-                dir_path = item.get('path') or f"{path}/{item.get('name', '')}"
-                self.delete_dir(dir_path, recursive=True)
+            for item in contents:
+                if item['is_dir']:
+                    self.delete_dir(item['path'], recursive=True)
 
         with self._lock:
-            if not self.handle:
-                raise NspireError("Device not open")
-            self.handle.delete_dir(path)
-    
-    def upload_directory(self, local_dir: str, remote_base_path: str, progress_callback=None):
+            self._get_handle().delete_dir(path)
+
+    def _ensure_dir(self, path: str):
+        """Create a directory unless it already exists."""
+        try:
+            with self._lock:
+                info = self._get_handle().attr(path)
+        except NotFoundError:
+            self.create_dir(path)
+            return
+        if not info.is_dir:
+            raise NspireError(f"Cannot create folder {path}: a file with the same name exists")
+
+    def upload_directory(self, local_dir: str, remote_base_path: str, progress_callback=None) -> List[str]:
         """Upload a directory recursively to the calculator
-        
+
+        The contents of local_dir are written into remote_base_path, which is
+        created if needed. Existing files with the same name are overwritten.
+        Files that the calculator refuses to store (it only accepts .tns
+        files) are skipped.
+
         Args:
             local_dir: Local directory path to upload
-            remote_base_path: Base path on calculator where to upload
-            progress_callback: Optional callback(current_file, total_files, bytes_uploaded, total_bytes)
+            remote_base_path: Path on calculator where the contents are uploaded
+            progress_callback: Optional callback(current_file, file_num, total_files, bytes_uploaded, total_bytes)
+
+        Returns:
+            Local paths of the files skipped because the calculator rejected them
         """
-        import os
-        
         if not os.path.isdir(local_dir):
             raise NspireError(f"Not a directory: {local_dir}")
-        
-        # Collect all files and directories
+        remote_base_path = _normalize_path(remote_base_path)
+
+        # Collect all files and directories. os.walk visits parents before
+        # children, so creating the directories in this order is safe.
+        dirs_to_create = [remote_base_path] if remote_base_path != '/' else []
         files_to_upload = []
-        dirs_to_create = []
         total_size = 0
-        
+
         for root, dirs, files in os.walk(local_dir):
-            # Calculate relative path from local_dir
             rel_path = os.path.relpath(root, local_dir)
-            if rel_path == '.':
-                rel_path = ''
-            
-            # Create directory path on calculator
-            if rel_path:
-                remote_dir = f"{remote_base_path.rstrip('/')}/{rel_path}".replace('\\', '/')
-            else:
-                remote_dir = remote_base_path.rstrip('/') or '/'
-            
-            # Add directories to create (with their parent path for ordering)
+            parts = [] if rel_path == '.' else rel_path.split(os.sep)
+            remote_dir = _normalize_path('/'.join([remote_base_path] + parts))
+
             for dir_name in dirs:
-                dir_path = os.path.join(root, dir_name)
-                remote_dir_path = f"{remote_dir}/{dir_name}".replace('\\', '/')
-                # Store with depth for sorting (deeper paths first)
-                depth = remote_dir_path.count('/')
-                dirs_to_create.append((depth, remote_dir_path))
-            
-            # Add files to upload
+                dirs_to_create.append(_join(remote_dir, dir_name))
+
             for file_name in files:
                 local_file_path = os.path.join(root, file_name)
                 try:
-                    # Skip if file doesn't exist (might be a broken symlink or deleted file)
-                    if not os.path.exists(local_file_path) or not os.path.isfile(local_file_path):
+                    # Skip broken symlinks, sockets, files deleted meanwhile...
+                    if not os.path.isfile(local_file_path):
                         continue
                     file_size = os.path.getsize(local_file_path)
-                except (OSError, FileNotFoundError):
-                    # Skip files that can't be accessed
+                except OSError:
                     continue
-                
-                if rel_path:
-                    remote_file_path = f"{remote_dir}/{file_name}".replace('\\', '/')
-                else:
-                    remote_file_path = f"{remote_base_path.rstrip('/')}/{file_name}".replace('\\', '/')
-                
                 total_size += file_size
-                files_to_upload.append((local_file_path, remote_file_path, file_size))
-        
-        # Create all directories first, ensuring parent directories are created before children
-        # Collect all unique directory paths (including parents)
-        all_dirs = set()
-        for depth, dir_path in dirs_to_create:
-            # Normalize path (remove double slashes, ensure proper format)
-            dir_path = dir_path.replace('//', '/').rstrip('/')
-            if not dir_path:
-                continue
-            
-            # Add the directory itself
-            all_dirs.add(dir_path)
-            # Add all parent directories
-            parts = [p for p in dir_path.split('/') if p]  # Remove empty parts
-            current_path = ''
-            for part in parts:
-                if current_path:
-                    current_path = f"{current_path}/{part}"
-                else:
-                    # Handle absolute vs relative paths
-                    if dir_path.startswith('/'):
-                        current_path = f"/{part}"
-                    else:
-                        current_path = part
-                if current_path:  # Only add non-empty paths
-                    all_dirs.add(current_path)
-        
-        # Sort directories by depth (shallow first, so parents are created before children)
-        dirs_sorted = sorted(all_dirs, key=lambda x: (x.count('/'), x))
-        
-        # Create directories in order
-        created_dirs = set()
-        for dir_path in dirs_sorted:
-            if not dir_path or dir_path in created_dirs:
-                continue
-            
-            # Normalize path again before creating
-            dir_path = dir_path.replace('//', '/').rstrip('/')
-            if not dir_path:
-                continue
-            
-            try:
-                self.create_dir(dir_path)
-            except NspireError as e:
-                # Uploading into an existing tree is fine
-                if "already exists" not in str(e).lower():
-                    raise
-            created_dirs.add(dir_path)
-        
+                files_to_upload.append((local_file_path, _join(remote_dir, file_name), file_size))
+
+        for dir_path in dirs_to_create:
+            # Uploading into an existing tree is fine
+            self._ensure_dir(dir_path)
+
         # Upload all files
-        total_uploaded = [0]  # Use list to allow modification in nested function
-        
+        skipped = []
+        total_uploaded = 0
+        total_files = len(files_to_upload)
+
         for idx, (local_file_path, remote_file_path, file_size) in enumerate(files_to_upload):
             if progress_callback:
-                progress_callback(remote_file_path, idx + 1, len(files_to_upload), total_uploaded[0], total_size)
-            
+                progress_callback(remote_file_path, idx + 1, total_files, total_uploaded, total_size)
+
             with open(local_file_path, 'rb') as f:
                 data = f.read()
-            
-            # Calculate bytes uploaded from previous files
-            bytes_from_previous = total_uploaded[0]
-            
+
+            # Bytes uploaded with the previous files
+            bytes_from_previous = total_uploaded
+
             def file_progress(bytes_written):
                 # bytes_written is for current file only, add bytes from previous files
                 if progress_callback:
-                    progress_callback(remote_file_path, idx + 1, len(files_to_upload), bytes_from_previous + bytes_written, total_size)
-            
-            self.write_file(remote_file_path, data, progress_callback=file_progress)
-            total_uploaded[0] += file_size
-    
+                    progress_callback(remote_file_path, idx + 1, total_files,
+                                      bytes_from_previous + bytes_written, total_size)
+
+            try:
+                self.write_file(remote_file_path, data, progress_callback=file_progress)
+            except WriteRejectedError:
+                skipped.append(local_file_path)
+            total_uploaded += file_size
+
+        return skipped
+
     def download_directory(self, remote_dir: str, local_base_dir: str, progress_callback=None):
         """Download a directory recursively from the calculator
-        
+
         Args:
             remote_dir: Directory path on calculator to download
             local_base_dir: Local directory where to save the downloaded files
-            progress_callback: Optional callback(current_file, total_files, bytes_downloaded, total_bytes)
+            progress_callback: Optional callback(current_file, file_num, total_files, bytes_downloaded, total_bytes)
         """
-        import os
-        
-        # Create local base directory if it doesn't exist
-        os.makedirs(local_base_dir, exist_ok=True)
-        
-        # Collect all files and directories
+        # Collect all files and directories first: a listing error aborts
+        # the download instead of silently skipping part of the tree.
         files_to_download = []
-        dirs_to_create = []
-        total_size = [0]  # Use list to allow modification in nested function
-        
+        dirs_to_create = [local_base_dir]
+        total_size = 0
+
         def collect_files(path: str, local_path: str):
             """Recursively collect files and directories"""
-            try:
-                items = self.list_dir(path)
-                for item in items:
-                    item_path = item.get('path', '')
-                    item_name = item.get('name', '')
-                    is_dir = item.get('is_dir', False)
-                    
-                    if not item_path:
-                        if path == "/" or path == "":
-                            item_path = f"/{item_name}"
-                        else:
-                            item_path = f"{path.rstrip('/')}/{item_name}"
-                    
-                    local_item_path = os.path.join(local_path, item_name)
-                    
-                    if is_dir:
-                        dirs_to_create.append(local_item_path)
-                        # Recursively collect from subdirectory
-                        collect_files(item_path, local_item_path)
-                    else:
-                        size = item.get('size', 0)
-                        total_size[0] += size
-                        files_to_download.append((item_path, local_item_path, size))
-            except Exception as e:
-                print(f"Error collecting files from {path}: {e}")
-        
-        # Collect all files and directories
-        collect_files(remote_dir, local_base_dir)
-        
+            nonlocal total_size
+            for item in self.list_dir(path):
+                local_item_path = os.path.join(local_path, check_local_name(item['name']))
+                if item['is_dir']:
+                    dirs_to_create.append(local_item_path)
+                    collect_files(item['path'], local_item_path)
+                else:
+                    total_size += item['size']
+                    files_to_download.append((item['path'], local_item_path, item['size']))
+
+        collect_files(_normalize_path(remote_dir), local_base_dir)
+
         # Create all directories
         for dir_path in dirs_to_create:
             os.makedirs(dir_path, exist_ok=True)
-        
+
         # Download all files
-        total_downloaded = [0]  # Use list to allow modification in nested function
-        
+        total_downloaded = 0
+        total_files = len(files_to_download)
+
         for idx, (remote_file_path, local_file_path, file_size) in enumerate(files_to_download):
             if progress_callback:
-                progress_callback(remote_file_path, idx + 1, len(files_to_download), total_downloaded[0], total_size[0])
-            
-            # Calculate bytes downloaded from previous files
-            bytes_from_previous = total_downloaded[0]
-            
+                progress_callback(remote_file_path, idx + 1, total_files, total_downloaded, total_size)
+
+            # Bytes downloaded with the previous files
+            bytes_from_previous = total_downloaded
+
             def file_progress(bytes_read):
                 # bytes_read is for current file only, add bytes from previous files
                 if progress_callback:
-                    progress_callback(remote_file_path, idx + 1, len(files_to_download), bytes_from_previous + bytes_read, total_size[0])
-            
+                    progress_callback(remote_file_path, idx + 1, total_files,
+                                      bytes_from_previous + bytes_read, total_size)
+
             data = self.read_file(remote_file_path, progress_callback=file_progress)
-            
-            # Ensure local directory exists
-            local_file_dir = os.path.dirname(local_file_path)
-            os.makedirs(local_file_dir, exist_ok=True)
-            
+
             with open(local_file_path, 'wb') as f:
                 f.write(data)
-            
-            total_downloaded[0] += len(data)
-    
+
+            total_downloaded += len(data)
+
     def create_dir(self, path: str):
         """Create a directory on the calculator"""
-        if not self.is_open or not self.handle:
-            # Try to reopen if closed
-            if not self.open():
-                raise NspireError("Device not open")
-        
-        path = path.replace('//', '/').rstrip('/')
-        if not path:
+        path = _normalize_path(path)
+        if path == '/':
             raise NspireError("Invalid directory path")
-        
+
         try:
             with self._lock:
-                if not self.handle and not self.open():
-                    raise NspireError("Device not open")
-                self.handle.create_dir(path)
+                self._get_handle().create_dir(path)
         except (NoDeviceError, NspireError):
             raise
         except Exception as e:
             raise NspireError(f"Create directory failed: {e}")
-    
+
+    def _check_destination_free(self, dest: str):
+        """Raise if dest already exists: copy/move never overwrite."""
+        if self.exists(dest):
+            raise NspireError(f"Destination already exists: {dest}")
+
     def move_file(self, src: str, dest: str):
         """Move/rename a file or directory on the calculator.
 
-        Uses the native move command when possible.  Cross top-level moves
-        (e.g. ``/dirA/file`` → ``/dirB/file``) are not supported natively;
-        in that case the move is performed via copy + delete.
+        Never overwrites an existing destination.  Uses the native move
+        command when possible.  Cross top-level moves (e.g. ``/dirA/file`` →
+        ``/dirB/file``) are not supported natively; in that case the move is
+        performed via copy + delete.
         """
-        if not self.is_open or not self.handle:
-            if not self.open():
-                raise NspireError("Device not open")
-
+        src, dest = _normalize_path(src), _normalize_path(dest)
         if src == dest:
             return
+        if src.lower() == dest.lower():
+            # Only the letter case changes: the file system is case-insensitive
+            self._rename_case(src, dest)
+            return
+        if _is_same_or_inside(dest, src):
+            raise NspireError(f"Cannot move '{src}' into itself")
+        self._check_destination_free(dest)
 
         try:
             with self._lock:
-                if not self.handle:
-                    raise NspireError("Device not open")
-                self.handle.move_file(src, dest)
-        except Exception:
-            with self._lock:
-                if not self.handle:
-                    raise NspireError("Device not open")
-                info = self.handle.attr(src.rstrip('/'))
-            if info.is_dir:
-                self.copy_directory(src.rstrip('/'), dest.rstrip('/'))
-                self.delete_dir(src.rstrip('/'), recursive=True)
-            else:
-                self.copy_file(src, dest)
-                self.delete_file(src)
-    
+                self._get_handle().move_file(src, dest)
+            return
+        except (NoDeviceError, ProtocolTimeoutError):
+            raise
+        except NspireError:
+            pass
+
+        with self._lock:
+            info = self._get_handle().attr(src)
+        if info.is_dir:
+            self._copy_tree(src, dest)
+            self.delete_dir(src, recursive=True)
+        else:
+            self._copy_file_data(src, dest)
+            self.delete_file(src)
+
+    def _rename_case(self, src: str, dest: str):
+        """Rename src to dest when the two names differ only in letter case.
+
+        The calculator refuses such a rename (0xFF12), so the item goes
+        through a temporary name in the same folder.  The temporary name keeps
+        the extension, which the calculator requires for files.
+        """
+        parent, name = src.rsplit('/', 1)
+        for n in range(100):
+            tmp = f"{parent}/__ren{n}_{name}"
+            if not self.exists(tmp):
+                break
+        else:
+            raise NspireError(f"Cannot rename '{src}': no free temporary name")
+
+        with self._lock:
+            handle = self._get_handle()
+            handle.move_file(src, tmp)
+            try:
+                handle.move_file(tmp, dest)
+            except Exception:
+                handle.move_file(tmp, src)
+                raise
+
     def copy_file(self, src: str, dest: str):
         """Copy a file on the calculator.
 
-        Uses the native copy command when possible.  Files larger than 32 KiB
-        cannot be copied natively (calculator returns an error); in that case
-        the copy is performed via read + write.
+        Never overwrites an existing destination (the native copy command
+        would).  Files larger than 32 KiB cannot be copied natively
+        (calculator returns an error); in that case the copy is performed
+        via read + write.
         """
-        if not self.is_open or not self.handle:
-            if not self.open():
-                raise NspireError("Device not open")
+        src, dest = _normalize_path(src), _normalize_path(dest)
+        if src.lower() == dest.lower():
+            raise NspireError(f"Cannot copy '{src}' onto itself")
+        self._check_destination_free(dest)
+        self._copy_file_data(src, dest)
 
+    def _copy_file_data(self, src: str, dest: str):
+        """Copy a file without checking the destination."""
         try:
             with self._lock:
-                if not self.handle:
-                    raise NspireError("Device not open")
-                self.handle.copy_file(src, dest)
-        except Exception:
-            data = self.read_file(src)
-            self.write_file(dest, data)
-    
+                self._get_handle().copy_file(src, dest)
+            return
+        except (NoDeviceError, ProtocolTimeoutError):
+            raise
+        except NspireError:
+            pass
+        data = self.read_file(src)
+        self.write_file(dest, data)
+
     def copy_directory(self, src: str, dest: str, progress_callback=None):
-        """Copy a directory recursively to the calculator
-        
+        """Copy a directory recursively on the calculator
+
+        Never overwrites or merges into an existing destination.
+
         Args:
             src: Source directory path on calculator
-            dest: Destination directory path on calculator
-            progress_callback: Optional callback(current_item, total_items)
+            dest: Destination directory path on calculator (must not exist)
+            progress_callback: Optional callback(current_item, total_items, src_path)
         """
-        if not self.is_open or not self.handle:
-            if not self.open():
-                raise NspireError("Device not open")
-        
-        # Normalize paths
-        src = src.rstrip('/')
-        dest = dest.rstrip('/')
-        
+        src, dest = _normalize_path(src), _normalize_path(dest)
+        if _is_same_or_inside(dest, src):
+            raise NspireError(f"Cannot copy '{src}' into itself")
+        self._check_destination_free(dest)
+        self._copy_tree(src, dest, progress_callback)
+
+    def _copy_tree(self, src: str, dest: str, progress_callback=None):
+        """Copy a directory recursively without checking the destination."""
         # List source directory
         try:
             items = self.list_dir(src)
         except Exception as e:
             raise NspireError(f"Cannot list source directory {src}: {e}")
-        
-        try:
-            self.create_dir(dest)
-        except NspireError as e:
-            if "already exists" not in str(e).lower():
-                raise
-        
+
+        self.create_dir(dest)
+
         total_items = len(items)
-        current_item = 0
-        
+
         # Copy all items
-        for item in items:
-            current_item += 1
-            item_name = item.get('name', '')
-            if not item_name:
-                continue
-            
-            src_path = f"{src}/{item_name}" if src != '/' else f"/{item_name}"
-            dest_path = f"{dest}/{item_name}" if dest != '/' else f"/{item_name}"
-            
-            is_dir = item.get('is_dir', False)
-            
+        for current_item, item in enumerate(items, 1):
+            src_path = item['path']
+            dest_path = _join(dest, item['name'])
+
             if progress_callback:
                 progress_callback(current_item, total_items, src_path)
-            
-            if is_dir:
+
+            if item['is_dir']:
                 # Recursively copy directory
-                self.copy_directory(src_path, dest_path, progress_callback)
+                self._copy_tree(src_path, dest_path, progress_callback)
             else:
                 # Copy file
                 try:
-                    self.copy_file(src_path, dest_path)
+                    self._copy_file_data(src_path, dest_path)
                 except Exception as e:
                     raise NspireError(f"Failed to copy file {src_path} to {dest_path}: {e}")
-    
+
     def move_directory(self, src: str, dest: str, progress_callback=None):
         """Move a directory on the calculator.
-        
+
         The native move command moves the whole tree in a single operation.
         """
         if progress_callback:
             progress_callback(1, 1, src)
-        self.move_file(src.rstrip('/'), dest.rstrip('/'))
-    
+        self.move_file(src, dest)
+
     def send_os(self, os_data: bytes, progress_callback=None):
         """Send OS update to calculator"""
         if not self.is_open or not self.handle:
@@ -635,7 +585,7 @@ class NspireDevice:
             def progress_wrapper(bytes_sent: int):
                 if progress_callback:
                     progress_callback(len(os_data) - bytes_sent)  # remaining
-            
+
             self.handle.send_os(os_data, progress_wrapper)
         except NoDeviceError:
             raise
@@ -645,32 +595,32 @@ class NspireDevice:
 
 class DeviceManager:
     """Manages TI-Nspire devices"""
-    
+
     def __init__(self):
         self.devices: Dict[Tuple[int, int], NspireDevice] = {}
         self._lock = threading.Lock()
         self._monitoring = False
         self._monitor_thread: Optional[threading.Thread] = None
-    
+
     def enumerate_devices(self) -> List[DeviceInfo]:
         """Enumerate all connected TI-Nspire devices"""
         devices = []
         try:
             # Find all USB devices
             all_devices = usb.core.find(find_all=True)
-            
+
             for dev in all_devices:
                 try:
                     if dev.idVendor == VID and dev.idProduct in (PID, PID_CX2):
                         bus_number = dev.bus
                         address = dev.address
                         key = (bus_number, address)
-                        
+
                         # Check if we already know about this device
-                        if key not in self.devices:
-                            nspire_dev = NspireDevice(dev, bus_number, address)
-                            self.devices[key] = nspire_dev
-                        
+                        with self._lock:
+                            if key not in self.devices:
+                                self.devices[key] = NspireDevice(dev, bus_number, address)
+
                         # Try to get device name
                         try:
                             name = usb.util.get_string(dev, dev.iProduct) or "TI-Nspire"
@@ -678,7 +628,7 @@ class DeviceManager:
                         except:
                             name = "TI-Nspire CX II" if dev.idProduct == PID_CX2 else "TI-Nspire"
                             needs_drivers = True
-                        
+
                         devices.append(DeviceInfo(
                             bus_number=bus_number,
                             address=address,
@@ -691,64 +641,63 @@ class DeviceManager:
                     continue
         except Exception as e:
             print(f"Error enumerating devices: {e}")
-        
+
         return devices
-    
+
     def get_device(self, bus_number: int, address: int) -> Optional[NspireDevice]:
         """Get a device by bus number and address"""
-        return self.devices.get((bus_number, address))
-    
+        with self._lock:
+            return self.devices.get((bus_number, address))
+
     def remove_device(self, bus_number: int, address: int):
         """Remove a device from the manager"""
-        key = (bus_number, address)
-        if key in self.devices:
-            device = self.devices[key]
+        with self._lock:
+            device = self.devices.pop((bus_number, address), None)
+        if device:
             device.close()
-            del self.devices[key]
-    
+
     def start_monitoring(self, callback=None):
         """Start monitoring for device connect/disconnect"""
         if self._monitoring:
             return
-        
+
         self._monitoring = True
-        
+
         def monitor():
             last_devices = set()
             while self._monitoring:
                 try:
                     current_devices = set()
                     all_devices = usb.core.find(find_all=True)
-                    
+
                     for dev in all_devices:
                         if dev.idVendor == VID and dev.idProduct in (PID, PID_CX2):
                             current_devices.add((dev.bus, dev.address))
-                    
+
                     # Check for new devices
                     new_devices = current_devices - last_devices
                     for bus, addr in new_devices:
                         if callback:
                             callback("connected", bus, addr)
-                    
+
                     # Check for removed devices
                     removed_devices = last_devices - current_devices
                     for bus, addr in removed_devices:
                         self.remove_device(bus, addr)
                         if callback:
                             callback("disconnected", bus, addr)
-                    
+
                     last_devices = current_devices
                     time.sleep(1)  # Check every second
                 except Exception as e:
                     print(f"Error in device monitoring: {e}")
                     time.sleep(1)
-        
+
         self._monitor_thread = threading.Thread(target=monitor, daemon=True)
         self._monitor_thread.start()
-    
+
     def stop_monitoring(self):
         """Stop monitoring for device connect/disconnect"""
         self._monitoring = False
         if self._monitor_thread:
             self._monitor_thread.join(timeout=2)
-

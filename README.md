@@ -14,7 +14,7 @@ A further advantage of writing the application in **Python** is that it can run 
 - **Browse** the calculator filesystem with a path bar, back navigation, and refresh
 - **Upload** individual files or entire folders from your computer
 - **Download** selected items or folders to your computer
-- **Copy**, **move**, **rename**, and **delete** files and directories
+- **Copy**, **move**, **rename**, and **delete** files and directories (copy, move and rename never overwrite an existing item; uploads ask before replacing files)
 - **Create new folders** on the calculator
 - **Multi-select operations** for batch work
 - **Automatic directory size calculation** in the file list
@@ -27,12 +27,14 @@ When [tkinterdnd2](https://github.com/pmgagne/tkinterdnd2) is installed (include
 
 ### Device support
 - Automatic USB device detection with hot-plug monitoring
-- Works with classic TI-Nspire models (Clickpad, Touchpad, CX, CX CAS) and **CX II / CX II CAS**
+- Works with classic TI-Nspire models (Clickpad, Touchpad, CX, CX CAS)
+- **CX II / CX II CAS** are detected but **not supported yet**: they need an additional USB transport layer (implemented by libnspire's `cx2.cpp`) that this application does not implement
 - Displays calculator name, OS version, storage usage, and RAM usage
-- Handles protocol differences between classic models and CX II transparently
 
 ### Robust file operations
 The TI-Nspire USB protocol has practical limits on real hardware (for example, native copy commands fail above 32 KiB, and empty directories must be deleted before removing a folder). TI-Nspire Python Link detects these cases and applies transparent fallbacks: read/write for large files, recursive delete and copy built from simpler commands.
+
+The calculator only stores `.tns` files: other files are rejected by the calculator itself (when uploading a folder they are skipped and listed at the end). Its file system is case-insensitive: renaming a file by changing only the letter case is supported.
 
 ### Languages
 - The interface is available in **English** (default) and **Italian**
@@ -45,7 +47,7 @@ The TI-Nspire USB protocol has practical limits on real hardware (for example, n
 | Model family | USB Product ID |
 |---|---|
 | TI-Nspire (Clickpad, Touchpad, CX, CX CAS) | `0xE012` |
-| TI-Nspire CX II / CX II CAS | `0xE022` |
+| TI-Nspire CX II / CX II CAS (not supported yet) | `0xE022` |
 
 All models use Texas Instruments vendor ID `0x0451`.
 
@@ -163,6 +165,7 @@ ti-nspire-python-link/
 │   ├── gui.py                    Tkinter GUI
 │   ├── usb_device.py             Device manager and high-level file API
 │   ├── protocol.py               USB protocol implementation
+│   ├── languages/                UI strings (English, Italian)
 │   └── debug_config.py           Debug logging setup (set DEBUG=1)
 └── requirements.txt
 ```
@@ -171,9 +174,11 @@ ti-nspire-python-link/
 
 ## Development
 
-Run the test suite:
+The test suites in `test/` are plain `unittest` scripts. The device and GUI suites need the calculator connected via USB and only touch the `/_devtest`, `/_devtest2`, `/_guitest` and `/_guitest2` folders on it:
 ```bash
-python -m pytest test/
+python test/test_protocol_offline.py   # no calculator needed
+python test/test_device_ops.py
+python test/test_gui_ops.py            # opens the GUI
 ```
 
 ---

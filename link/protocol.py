@@ -1,12 +1,12 @@
 """
 TI-Nspire USB protocol implementation.
 """
+import errno
 import struct
 import time
 import logging
-from typing import Optional, List, Dict, Callable, Tuple
+from typing import Optional, List, Callable
 from dataclasses import dataclass
-from enum import IntEnum
 
 import usb.core
 import usb.util
@@ -46,6 +46,21 @@ DEVINFO_CMD_EXTENSIONS = 0x03
 
 class ProtocolError(Exception):
     """Protocol communication error"""
+    pass
+
+
+class NotFoundError(ProtocolError):
+    """File or directory does not exist on the calculator"""
+    pass
+
+
+class WriteRejectedError(ProtocolError):
+    """The calculator refused to store a file (e.g. not a .tns file)"""
+    pass
+
+
+class ProtocolTimeoutError(ProtocolError):
+    """The calculator did not answer in time"""
     pass
 
 
@@ -173,8 +188,8 @@ class Packet:
         """Calculate data checksum (CRC-like algorithm)."""
         # Use fulldata (data + bigdatasize if bigdata)
         if self.bigdata:
-            # fulldata = bigdatasize (4 bytes) + bigdata
-            data = struct.pack('<I', self.bigdatasize) + bytes(self.data[:self.bigdatasize])
+            # fulldata = bigdatasize (4 bytes, big-endian) + bigdata
+            data = struct.pack('>I', self.bigdatasize) + bytes(self.data[:self.bigdatasize])
         else:
             # fulldata = data
             data = bytes(self.data[:self.data_size])
@@ -217,8 +232,8 @@ class Packet:
             header_checksum_val)
         # Add data
         if self.bigdata:
-            # For bigdata, include bigdatasize (4 bytes, little-endian) before data
-            data = struct.pack('<I', self.bigdatasize) + bytes(self.data[:self.bigdatasize])
+            # For bigdata, include bigdatasize (4 bytes, big-endian) before data
+            data = struct.pack('>I', self.bigdatasize) + bytes(self.data[:self.bigdatasize])
         else:
             data = bytes(self.data[:data_size])
         return header + data
@@ -243,10 +258,10 @@ class Packet:
         # (We'll validate after setting data)
         # Get data size - if data_size == 0xFF, it's bigdata
         if p.data_size == 0xFF:
-            # Bigdata: read bigdatasize (4 bytes, little-endian) after header
+            # Bigdata: read bigdatasize (4 bytes, big-endian) after header
             if len(data) < HEADER_SIZE + 4:
                 raise ProtocolError("Packet too short for bigdata size")
-            p.bigdatasize = struct.unpack('<I', data[HEADER_SIZE:HEADER_SIZE+4])[0]
+            p.bigdatasize = struct.unpack('>I', data[HEADER_SIZE:HEADER_SIZE+4])[0]
             p.bigdata = True
             data_size = p.bigdatasize
             data_offset = HEADER_SIZE + 4
@@ -342,14 +357,14 @@ class Handle:
                 try:
                     self.device.set_configuration(self.CONFIGURATION)
                 except usb.core.USBError as e:
-                    if e.errno != 16:  # 16 = already configured
+                    if e.errno != errno.EBUSY:  # already configured
                         raise
-                
+
                 # Claim interface
                 try:
                     usb.util.claim_interface(self.device, self.INTERFACE)
                 except usb.core.USBError as e:
-                    if e.errno == 16:  # Resource busy
+                    if e.errno == errno.EBUSY:  # Resource busy
                         # Try to detach kernel driver
                         try:
                             if self.device.is_kernel_driver_active(self.INTERFACE):
@@ -376,10 +391,11 @@ class Handle:
                 self.handle.write(self.ENDPOINT_OUT, b'', self.TIMEOUT)
             return ret
         except usb.core.USBError as e:
-            if e.errno == 19:
+            # pyusb maps libusb errors to the platform's errno values
+            if e.errno == errno.ENODEV:
                 raise NoDeviceError("Device disconnected")
-            elif e.errno == 110:
-                raise ProtocolError("Operation timed out")
+            elif e.errno == errno.ETIMEDOUT:
+                raise ProtocolTimeoutError("Operation timed out")
             raise ProtocolError(f"Write failed: {e}")
     
     def _bulk_read(self, length: int) -> bytes:
@@ -391,10 +407,10 @@ class Handle:
                 logger.debug(f"RX {len(data)}: {data.hex()}")
             return data
         except usb.core.USBError as e:
-            if e.errno == 19:
+            if e.errno == errno.ENODEV:
                 raise NoDeviceError("Device disconnected")
-            elif e.errno == 110:
-                raise ProtocolError("Operation timed out")
+            elif e.errno == errno.ETIMEDOUT:
+                raise ProtocolTimeoutError("Operation timed out")
             raise ProtocolError(f"Read failed: {e}")
 
     def _initialize(self):
@@ -432,7 +448,7 @@ class Handle:
             
             self._initialized = True
             logger.debug("Device initialized")
-        except (NoDeviceError, ProtocolError) as e:
+        except (NoDeviceError, ProtocolError):
             # Reset initialization state on error
             self._initialized = False
             self.handle = None
@@ -549,269 +565,134 @@ class Handle:
     
     def _data_write(self, data: bytes):
         """Write data to current service"""
+        if len(data) > self.packet_max_datasize():
+            # A longer payload would need a "bigdata" packet, which only the
+            # CX II understands: refuse instead of confusing the calculator.
+            raise ProtocolError(f"Command too long ({len(data)} bytes): "
+                                f"path or name too long")
         pkt = Packet()
         pkt.set_data(data)
         self._packet_send(pkt)
-    
+
     def _data_read(self, maxlen: int) -> bytes:
         """Read data from current service"""
         pkt = self._packet_recv()
         data_size = pkt.data_size if pkt.data_size != 0xFF else pkt.bigdatasize
         return bytes(pkt.data[:min(data_size, maxlen)])
-    
-    def _data_read_continuous(self, total_len: int, buffer: bytearray, progress_callback=None) -> int:
-        """Read continuous data stream from current service
-        
-        This is used for reading large files where data comes in multiple packets.
-        Each packet is automatically ACKed by _packet_recv, so we just need to
-        keep reading until we have all the data.
+
+    # Battery status codes (libnspire: enum nspire_battery)
+    _BATTERY_STATUS = {0x00: "Powered", 0xF1: "Low", 0x7F: "Ok"}
+    # Hardware type codes (libnspire: enum nspire_type)
+    _HW_TYPES = {0x0E: "Cas", 0x1E: "NonCas", 0x0F: "CasCx", 0x1F: "NonCasCx"}
+    # Run levels (libnspire: enum nspire_runlevel)
+    _RUN_LEVELS = {1: "Recovery", 2: "Os"}
+
+    @staticmethod
+    def _cstring(buffer: bytes, start: int, end: Optional[int] = None) -> str:
+        """Decode a NUL-terminated string found in buffer[start:end]."""
+        raw = buffer[start:end]
+        nul = raw.find(b'\x00')
+        if nul >= 0:
+            raw = raw[:nul]
+        return raw.decode('utf-8', errors='ignore')
+
+    @staticmethod
+    def _parse_version(raw: bytes) -> Version:
+        """Decode a 4-byte version: major, minor*10 + patch, build (u16 BE).
+
+        For example OS 4.5.3.14 is sent as 04 35 00 0E (0x35 = 53).
         """
-        total_read = 0
-        ptr = 0
-        
-        while total_read < total_len:
-            remaining = total_len - total_read
-            # Read one packet at a time
-            pkt = self._packet_recv()
-            data_size = pkt.data_size if pkt.data_size != 0xFF else pkt.bigdatasize
-            
-            # Copy data to buffer
-            to_copy = min(data_size, remaining, len(buffer) - ptr)
-            if to_copy > 0:
-                buffer[ptr:ptr+to_copy] = pkt.data[:to_copy]
-                ptr += to_copy
-                total_read += to_copy
-            
-            if progress_callback:
-                progress_callback(total_read)
-            
-            # If we got less data than the packet size, we might be done
-            if data_size < pkt.data_size or total_read >= total_len:
-                break
-        
-        return total_read
-    
+        if len(raw) < 4:
+            return Version(0, 0, 0, 0)
+        return Version(raw[0], raw[1] // 10, raw[1] % 10, (raw[2] << 8) | raw[3])
+
+    @classmethod
+    def _parse_info(cls, devinfo: bytes, name_buffer: bytes,
+                    ext_buffer: bytes) -> Info:
+        """Parse the replies of the device info service (0x4020).
+
+        devinfo is the reply to command 0x01: one status byte followed by the
+        packed struct deviceinfo_01, whose multi-byte fields are big-endian:
+
+            0 flash_free u64     8 flash_total u64   16 ram_free u64
+           24 ram_total u64     32 batt_lvl u8       33 padding u8
+           34 is_charging u8    35 clock_speed u8    36 p_version[4]
+           40 boot1_version[4]  44 boot2_version[4]  48 h_version u32
+           52 run_level u16     54 lcd_x u16         56 lcd_y u16
+           58 lcd_width u16     60 lcd_height u16    62 lcd_bbp u8
+           63 lcd_sample_mode u8  64 device u8       65 electronic_id[17]
+           82 full_electronic_id[27]
+        """
+        d = devinfo[1:]
+        if len(d) < 32:
+            raise ProtocolError("Device info response too short")
+
+        def u8(offset: int, default: int = 0) -> int:
+            return d[offset] if offset < len(d) else default
+
+        def u16(offset: int) -> int:
+            return struct.unpack_from('>H', d, offset)[0] if offset + 2 <= len(d) else 0
+
+        flash_free, flash_total, ram_free, ram_total = struct.unpack_from('>QQQQ', d, 0)
+        batt_lvl = u8(32, 0xFF)
+        run_level = u16(52)
+
+        if len(d) > 64:
+            hw_type = cls._HW_TYPES.get(d[64], f"Unknown(0x{d[64]:02x})")
+        else:
+            hw_type = "Unknown"
+
+        # Reply to 0x02: status byte + device name
+        name = cls._cstring(name_buffer, 1) or "TI-Nspire"
+
+        # Reply to 0x03: status byte + document extension + OS extension
+        extensions = ext_buffer[1:].split(b'\x00')
+        file_ext = extensions[0].decode('utf-8', errors='ignore') if extensions[0] else ".tns"
+        os_ext = (extensions[1].decode('utf-8', errors='ignore')
+                  if len(extensions) > 1 and extensions[1] else ".tcc")
+
+        return Info(
+            name=name,
+            id=cls._cstring(d, 65, 82) or "Unknown",
+            version=cls._parse_version(d[36:40]),
+            boot1_version=cls._parse_version(d[40:44]),
+            boot2_version=cls._parse_version(d[44:48]),
+            hw_type=hw_type,
+            clock_speed=u8(35),
+            lcd=LCD(u16(58), u16(60), u8(62), u8(63)),
+            os_extension=os_ext,
+            file_extension=file_ext,
+            total_storage=flash_total,
+            free_storage=flash_free,
+            total_ram=ram_total,
+            free_ram=ram_free,
+            run_level=cls._RUN_LEVELS.get(run_level, f"Unknown({run_level})"),
+            battery=cls._BATTERY_STATUS.get(batt_lvl, "Unknown"),
+            is_charging=bool(u8(34))
+        )
+
     def info(self) -> Info:
         """Get calculator information"""
-        self._initialize()
-        
-        # Make sure we're not already connected
-        if self.connected:
-            self._service_disconnect()
-        
+        self._prepare_filesystem_op()
+
         try:
             self._service_connect(SERVICE_DEVICE_INFO)
-            
-            # Command 0x01: Get device info
+
+            # Command 0x01: device information (struct deviceinfo_01)
             self._data_write(bytes([DEVINFO_CMD_NAME]))
-            buffer = self._data_read(253)
-            
-            # Parse device info (shift up one byte to align)
-            if len(buffer) < 2:
-                raise ProtocolError("Invalid device info response")
-            
-            # Parse structure deviceinfo_01 (packed struct)
-            # Skip first byte, then parse the structure
-            devinfo_data = buffer[1:] if len(buffer) > 1 else buffer
-            
-            # Structure layout (packed):
-            # uint64_t flash_free, flash_total;  (8 bytes each, little-endian)
-            # uint64_t ram_free, ram_total;      (8 bytes each, little-endian)
-            # uint8_t batt_lvl;
-            # uint8_t __padding;
-            # uint8_t is_charging;
-            # uint8_t clock_speed;
-            # uint8_t p_version[4];
-            # uint8_t boot1_version[4];
-            # uint8_t boot2_version[4];
-            # uint32_t h_version;
-            # uint16_t run_level;
-            # uint16_t lcd_x, lcd_y, lcd_width, lcd_height;
-            # uint8_t lcd_bbp;
-            # uint8_t lcd_sample_mode;
-            # uint8_t device;
-            # uint8_t electronic_id[17];
-            # uint8_t full_electronic_id[27];
-            
-            if len(devinfo_data) < 8 * 4:  # At least 4 uint64_t
-                raise ProtocolError("Device info response too short")
-            
-            offset = 0
-            # Parse uint64_t fields (big-endian, network byte order)
-            flash_free = struct.unpack('>Q', devinfo_data[offset:offset+8])[0]
-            offset += 8
-            flash_total = struct.unpack('>Q', devinfo_data[offset:offset+8])[0]
-            offset += 8
-            ram_free = struct.unpack('>Q', devinfo_data[offset:offset+8])[0]
-            offset += 8
-            ram_total = struct.unpack('>Q', devinfo_data[offset:offset+8])[0]
-            offset += 8
-            
-            # Parse other fields if available
-            if len(devinfo_data) > offset + 1:
-                batt_lvl = devinfo_data[offset]
-                offset += 1
-            else:
-                batt_lvl = 0
-            
-            if len(devinfo_data) > offset + 1:
-                offset += 1  # __padding
-                is_charging = devinfo_data[offset]
-                offset += 1
-            else:
-                is_charging = 0
-            
-            if len(devinfo_data) > offset:
-                clock_speed = devinfo_data[offset]
-                offset += 1
-            else:
-                clock_speed = 132
-            
-            # Parse versions
-            if len(devinfo_data) > offset + 12:
-                p_version = devinfo_data[offset:offset+4]
-                offset += 4
-                boot1_version = devinfo_data[offset:offset+4]
-                offset += 4
-                boot2_version = devinfo_data[offset:offset+4]
-                offset += 4
-            else:
-                p_version = [4, 5, 0, 0]
-                boot1_version = [3, 0, 0, 0]
-                boot2_version = [3, 2, 4, 0]
-            
-            # Parse LCD info
-            if len(devinfo_data) > offset + 10:
-                h_version = struct.unpack('<I', devinfo_data[offset:offset+4])[0]
-                offset += 4
-                run_level = struct.unpack('<H', devinfo_data[offset:offset+2])[0]
-                offset += 2
-                lcd_x = struct.unpack('<H', devinfo_data[offset:offset+2])[0]
-                offset += 2
-                lcd_y = struct.unpack('<H', devinfo_data[offset:offset+2])[0]
-                offset += 2
-                lcd_width = struct.unpack('<H', devinfo_data[offset:offset+2])[0]
-                offset += 2
-                lcd_height = struct.unpack('<H', devinfo_data[offset:offset+2])[0]
-                offset += 2
-                lcd_bbp = devinfo_data[offset] if offset < len(devinfo_data) else 16
-                offset += 1
-                lcd_sample_mode = devinfo_data[offset] if offset < len(devinfo_data) else 0
-                offset += 1
-                device = devinfo_data[offset] if offset < len(devinfo_data) else 0
-            else:
-                lcd_width = 320
-                lcd_height = 240
-                lcd_bbp = 16
-                lcd_sample_mode = 0
-                device = 0
-                run_level = 0
-            
-            # Parse battery status
-            battery_str = "Ok"
-            if batt_lvl == 0:
-                battery_str = "Powered"
-            elif batt_lvl < 20:
-                battery_str = "Low"
-            elif batt_lvl < 50:
-                battery_str = "Ok"
-            else:
-                battery_str = "Ok"
-            
-            # Command 0x02: Get device name
+            devinfo = self._data_read(253)
+
+            # Command 0x02: device name
             self._data_write(bytes([DEVINFO_CMD_DEVNAME]))
             name_buffer = self._data_read(253)
-            
-            # Parse name (null-terminated string after first byte)
-            name = "TI-Nspire"
-            if len(name_buffer) > 1:
-                try:
-                    name_end = name_buffer[1:].find(b'\x00')
-                    if name_end > 0:
-                        name = name_buffer[1:name_end+1].decode('utf-8', errors='ignore')
-                except:
-                    pass
-            
-            # Command 0x03: Get extensions
+
+            # Command 0x03: file and OS extensions
             self._data_write(bytes([DEVINFO_CMD_EXTENSIONS]))
             ext_buffer = self._data_read(253)
-            
-            # Parse extensions
-            os_ext = ".tcc"
-            file_ext = ".tns"
-            if len(ext_buffer) > 1:
-                try:
-                    # Format: byte, os_ext (null-term), file_ext (null-term)
-                    os_start = 1
-                    os_end = ext_buffer[os_start:].find(b'\x00')
-                    if os_end > 0:
-                        os_ext = ext_buffer[os_start:os_start+os_end].decode('utf-8', errors='ignore')
-                    file_start = os_start + os_end + 1
-                    file_end = ext_buffer[file_start:].find(b'\x00')
-                    if file_end > 0:
-                        file_ext = ext_buffer[file_start:file_start+file_end].decode('utf-8', errors='ignore')
-                except:
-                    pass
-            
-            # Parse electronic ID if available
-            electronic_id = "Unknown"
-            if len(devinfo_data) > offset + 17:
-                try:
-                    eid_end = devinfo_data[offset:offset+17].find(b'\x00')
-                    if eid_end > 0:
-                        electronic_id = devinfo_data[offset:offset+eid_end].decode('utf-8', errors='ignore')
-                    else:
-                        electronic_id = devinfo_data[offset:offset+17].decode('utf-8', errors='ignore')
-                except:
-                    pass
-            
-            # Map run_level
-            run_level_str = "Os"
-            if run_level == 0:
-                run_level_str = "Os"
-            elif run_level == 1:
-                run_level_str = "Diags"
-            else:
-                run_level_str = f"Unknown({run_level})"
-            
-            # Map hw_type
-            hw_type_map = {
-                0: "NonCas",
-                1: "Cas",
-                2: "NonCasCx",
-                3: "CasCx",
-                4: "NonCasCx2",
-                5: "CasCx2"
-            }
-            hw_type = hw_type_map.get(device, f"Unknown({device})")
-            
-            # Parse version build numbers: build = version[2]<<8 | version[3]
-            os_build = (p_version[2] << 8) | p_version[3] if len(p_version) > 3 else 0
-            boot1_build = (boot1_version[2] << 8) | boot1_version[3] if len(boot1_version) > 3 else 0
-            boot2_build = (boot2_version[2] << 8) | boot2_version[3] if len(boot2_version) > 3 else 0
-            
-            # Return parsed info
-            return Info(
-                name=name,
-                id=electronic_id,
-                version=Version(p_version[0], p_version[1], 0, os_build),
-                boot1_version=Version(boot1_version[0], boot1_version[1], 0, boot1_build),
-                boot2_version=Version(boot2_version[0], boot2_version[1], 0, boot2_build),
-                hw_type=hw_type,
-                clock_speed=clock_speed,
-                lcd=LCD(lcd_width, lcd_height, lcd_bbp, lcd_sample_mode),
-                os_extension=os_ext,
-                file_extension=file_ext,
-                total_storage=flash_total,
-                free_storage=flash_free,
-                total_ram=ram_total,
-                free_ram=ram_free,
-                run_level=run_level_str,
-                battery=battery_str,
-                is_charging=bool(is_charging)
-            )
         finally:
             self._service_disconnect()
+
+        return self._parse_info(devinfo, name_buffer, ext_buffer)
     
     @staticmethod
     def _parse_dir_entry(buffer: bytes) -> Optional[FileInfo]:
@@ -877,7 +758,9 @@ class Handle:
 
             buffer = self._data_read(254)
             if len(buffer) < 1 or buffer[0] != 0x20:
-                raise ProtocolError("File or directory not found")
+                raise NotFoundError("File or directory not found")
+            if len(buffer) < 10:
+                raise ProtocolError("Invalid attribute response")
 
             ptr = 1
             size = struct.unpack('>I', buffer[ptr:ptr + 4])[0]
@@ -907,9 +790,9 @@ class Handle:
             # Read response (2 bytes: status, code)
             response = self._data_read(2)
             if len(response) >= 2:
-                code = response[1] if len(response) > 1 else 0
+                code = response[1]
                 if code == 0x0A:
-                    raise ProtocolError("Directory does not exist")
+                    raise NotFoundError("Directory does not exist")
                 elif code == 0x0F:
                     raise ProtocolError("Invalid path")
             
@@ -936,7 +819,7 @@ class Handle:
         finally:
             self._service_disconnect()
     
-    def read_file(self, path: str, buffer: bytearray, progress_callback: Optional[Callable[[int], None]] = None) -> int:
+    def read_file(self, path: str, progress_callback: Optional[Callable[[int], None]] = None) -> bytes:
         """Read file from calculator.
 
         - Service: 0x4060
@@ -947,82 +830,58 @@ class Handle:
         - Send 0xFF00 to finish
         """
         self._prepare_filesystem_op()
-        
+
         try:
             self._service_connect(SERVICE_DIRECTORY_LIST)  # 0x4060 for file operations
-            
+
             # Command 0x0701: Read file request
             # Format: "hs" = h (0x0701), s (path)
-            path_str = path.encode('utf-8')
-            path_len = len(path_str)
-            
-            cmd = bytearray()
-            cmd.extend(struct.pack('>H', 0x0701))  # Big-endian 16-bit
-            
-            # 's': string with padding to 8 bytes if shorter
-            # Initialize 9 bytes to zero, copy string, then:
-            #   if < 8: skip to byte 8 and add null = 9 bytes total
-            #   if >= 8: skip to end of string and add null = strl + 1 bytes
-            temp_buf = bytearray(9)  # Initialize to zeros
-            temp_buf[:path_len] = path_str  # Copy string
-            
-            if path_len < 8:
-                # Use first 8 bytes, then add null at position 8
-                cmd.extend(temp_buf[:8])
-                cmd.append(0)  # null at position 8 (total 9 bytes)
-            else:
-                # Use full string + null
-                cmd.extend(path_str)
-                cmd.append(0)  # null terminator
-            
+            cmd = bytearray(struct.pack('>H', 0x0701))
+            cmd.extend(self._encode_path_string(path))
             self._data_write(bytes(cmd))
-            
+
             # Read response: h000000000w (result, 9 zeros, data_len)
             # Format: h (2 bytes) + 000000000 (9 bytes) + w (4 bytes) = 15 bytes
             response = self._data_read(254)
+            if len(response) >= 2 and struct.unpack('>H', response[0:2])[0] != 0x0301:
+                result = struct.unpack('>H', response[0:2])[0]
+                raise NotFoundError(f"File not found: result=0x{result:04x}")
             if len(response) < 15:
                 raise ProtocolError(f"Invalid read response: got {len(response)} bytes, expected 15")
-            
-            # Parse: h (result), 000000000 (9 zeros), w (data_len)
-            result = struct.unpack('>H', response[0:2])[0]
-            if result != 0x0301:
-                raise ProtocolError(f"File not found: result=0x{result:04x}")
-            
+
             # Check zeros (should be 9 bytes of zeros)
             if response[2:11] != b'\x00' * 9:
                 raise ProtocolError("Invalid response format: zeros not found")
-            
-            # Get data length (32-bit, big-endian)
+
+            # Get data length (32-bit, big-endian): the buffer is sized on it,
+            # so files of any size can be read.
             data_len = struct.unpack('>I', response[11:15])[0]
-            
+            buffer = bytearray(data_len)
+
             # Send 0x04 to start transfer
             self._data_write(bytes([0x04]))
-            
+
             # Read data chunks; each packet payload is 0x05 followed by file data
             total_read = 0
-            ptr = 0
-            
+
             while total_read < data_len:
                 chunk = self._data_read(self.packet_max_datasize())
                 if len(chunk) < 1 or chunk[0] != 0x05:
                     header = chunk[0] if chunk else None
                     raise ProtocolError(f"Unexpected chunk header: {header!r}, expected 0x05 "
                                         f"(read {total_read}/{data_len} bytes)")
-                
-                actual_data = chunk[1:]
-                to_copy = min(len(actual_data), data_len - total_read, len(buffer) - ptr)
-                if to_copy > 0:
-                    buffer[ptr:ptr+to_copy] = actual_data[:to_copy]
-                    ptr += to_copy
-                    total_read += to_copy
-                
+
+                to_copy = min(len(chunk) - 1, data_len - total_read)
+                buffer[total_read:total_read + to_copy] = chunk[1:1 + to_copy]
+                total_read += to_copy
+
                 if progress_callback:
                     progress_callback(total_read)
-            
+
             # Acknowledge end of transfer
             self._data_write(struct.pack('>H', 0xFF00))
-            
-            return total_read
+
+            return bytes(buffer)
         finally:
             self._service_disconnect()
     
@@ -1042,45 +901,28 @@ class Handle:
             
             # Command 0x0301: Write file request
             # Format: "hsw" = h (0x0301), s (path), w (size)
-            path_str = path.encode('utf-8')
-            path_len = len(path_str)
             data_size = len(data)
-            
-            cmd = bytearray()
-            cmd.extend(struct.pack('>H', 0x0301))  # Big-endian 16-bit
-            
-            # 's': string with padding to 8 bytes if shorter
-            # Initialize 9 bytes to zero, copy string, then:
-            #   if < 8: skip to byte 8 and add null = 9 bytes total
-            #   if >= 8: skip to end of string and add null = strl + 1 bytes
-            temp_buf = bytearray(9)  # Initialize to zeros
-            temp_buf[:path_len] = path_str  # Copy string
-            
-            if path_len < 8:
-                # Use first 8 bytes, then add null at position 8
-                cmd.extend(temp_buf[:8])
-                cmd.append(0)  # null at position 8 (total 9 bytes)
-            else:
-                # Use full string + null
-                cmd.extend(path_str)
-                cmd.append(0)  # null terminator
-            
+            cmd = bytearray(struct.pack('>H', 0x0301))
+            cmd.extend(self._encode_path_string(path))
             # 'w': 32-bit size (big-endian)
             cmd.extend(struct.pack('>I', data_size))
-            
+
             self._data_write(bytes(cmd))
-            
+
             # Read response (should be 0x04)
             response = self._data_read(254)
             logger.debug(f"Write response: {len(response)} bytes: {response.hex()[:32]}")
             if len(response) < 1:
                 raise ProtocolError("No response to write request")
             if response[0] != 0x04:
-                raise ProtocolError(f"Write request rejected: got 0x{response[0]:02x}, expected 0x04")
+                # Observed on real hardware: any name not ending in ".tns"
+                # (even ".TNS") is refused with 0xff before any data is sent.
+                raise WriteRejectedError(
+                    f"The calculator rejected the file (0x{response[0]:02x}): only .tns "
+                    f"files can be stored; check the file name and the free space")
             
             # Write data in chunks
             max_chunk = self.packet_max_datasize() - 1  # -1 for command byte
-            ptr = 0
             written = 0
             
             while written < data_size:
@@ -1120,39 +962,21 @@ class Handle:
             
             # Command 0x0901: Delete file request
             # Format: "hs0" = h (0x0901), s (path), 0 (zero byte)
-            path_str = path.encode('utf-8')
-            path_len = len(path_str)
-            
-            cmd = bytearray()
-            cmd.extend(struct.pack('>H', 0x0901))  # Big-endian 16-bit
-            
-            # 's': string with padding
-            temp_buf = bytearray(9)  # Initialize to zeros
-            temp_buf[:path_len] = path_str  # Copy string
-            
-            if path_len < 8:
-                # Use first 8 bytes, then add null at position 8
-                cmd.extend(temp_buf[:8])
-                cmd.append(0)  # null at position 8 (total 9 bytes)
-            else:
-                # Use full string + null
-                cmd.extend(path_str)
-                cmd.append(0)  # null terminator
-            
-            # '0': zero byte
+            cmd = bytearray(struct.pack('>H', 0x0901))
+            cmd.extend(self._encode_path_string(path))
             cmd.append(0)
-            
+
             self._data_write(bytes(cmd))
-            
+
             # Read response (should be 0xFF00)
             response = self._data_read(254)
             if len(response) < 2:
                 raise ProtocolError("No response to delete request")
-            
+
             result = struct.unpack('>H', response[0:2])[0]
             if result != 0xFF00:
                 if result == 0xFF0A:
-                    raise ProtocolError(f"File not found: 0x{result:04x}")
+                    raise NotFoundError(f"File not found: 0x{result:04x}")
                 raise ProtocolError(f"Delete failed: 0x{result:04x}")
         finally:
             self._service_disconnect()
@@ -1171,37 +995,21 @@ class Handle:
             
             # Command 0x0B03: Delete directory request
             # Format: "hs" = h (0x0B03), s (path)
-            path_str = path.encode('utf-8')
-            path_len = len(path_str)
-            
-            cmd = bytearray()
-            cmd.extend(struct.pack('>H', 0x0B03))  # Big-endian 16-bit
-            
-            # 's': string with padding
-            temp_buf = bytearray(9)  # Initialize to zeros
-            temp_buf[:path_len] = path_str  # Copy string
-            
-            if path_len < 8:
-                # Use first 8 bytes, then add null at position 8
-                cmd.extend(temp_buf[:8])
-                cmd.append(0)  # null at position 8 (total 9 bytes)
-            else:
-                # Use full string + null
-                cmd.extend(path_str)
-                cmd.append(0)  # null terminator
-            
+            cmd = bytearray(struct.pack('>H', 0x0B03))
+            cmd.extend(self._encode_path_string(path))
+
             self._data_write(bytes(cmd))
-            
+
             # Read response (should be 0xFF00)
             response = self._data_read(254)
             if len(response) < 2:
                 raise ProtocolError("No response to delete directory request")
-            
+
             result = struct.unpack('>H', response[0:2])[0]
             if result == 0xFF00:
                 pass
             elif result == 0xFF0A:
-                raise ProtocolError("Directory not found (0xFF0A)")
+                raise NotFoundError("Directory not found (0xFF0A)")
             elif result == 0xFF0E:
                 raise ProtocolError("Directory not empty (0xFF0E)")
             else:
@@ -1223,25 +1031,9 @@ class Handle:
             
             # Command 0x0A03: Create directory request
             # Format: "hs" = h (0x0A03), s (path)
-            path_str = path.encode('utf-8')
-            path_len = len(path_str)
-            
-            cmd = bytearray()
-            cmd.extend(struct.pack('>H', 0x0A03))  # Big-endian 16-bit
-            
-            # 's': string with padding
-            temp_buf = bytearray(9)  # Initialize to zeros
-            temp_buf[:path_len] = path_str  # Copy string
-            
-            if path_len < 8:
-                # Use first 8 bytes, then add null at position 8
-                cmd.extend(temp_buf[:8])
-                cmd.append(0)  # null at position 8 (total 9 bytes)
-            else:
-                # Use full string + null
-                cmd.extend(path_str)
-                cmd.append(0)  # null terminator
-            
+            cmd = bytearray(struct.pack('>H', 0x0A03))
+            cmd.extend(self._encode_path_string(path))
+
             self._data_write(bytes(cmd))
             
             # Read response (should be 0xFF00)
@@ -1280,7 +1072,7 @@ class Handle:
             
             result = struct.unpack('>H', response[0:2])[0]
             if result != 0xFF00:
-                raise ProtocolError(f"Move failed: 0x{result:04x} (source not found or destination already exists)")
+                raise ProtocolError(f"Move failed: 0x{result:04x}")
         finally:
             self._service_disconnect()
     
@@ -1309,7 +1101,7 @@ class Handle:
             
             result = struct.unpack('>H', response[0:2])[0]
             if result != 0xFF00:
-                raise ProtocolError(f"Copy failed: 0x{result:04x} (source not found or destination already exists)")
+                raise ProtocolError(f"Copy failed: 0x{result:04x}")
         finally:
             self._service_disconnect()
     
@@ -1328,6 +1120,11 @@ class Handle:
             if self.handle:
                 try:
                     usb.util.release_interface(self.device, self.INTERFACE)
+                except:
+                    pass
+                try:
+                    # Also close the libusb handle (it is reopened on demand)
+                    usb.util.dispose_resources(self.device)
                 except:
                     pass
             self.handle = None

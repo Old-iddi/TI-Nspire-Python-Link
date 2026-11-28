@@ -4,16 +4,45 @@ GUI for TI-Nspire Python Link using tkinter
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 import os
-import tempfile
 import threading
 from typing import Optional, List, Dict, Tuple
 
-from .usb_device import DeviceManager, DeviceInfo, NspireDevice
+from .usb_device import (DeviceManager, DeviceInfo, NspireDevice, NoDeviceError,
+                         ProtocolTimeoutError, WriteRejectedError, check_local_name)
 from .languages import i18n
 
 
 def _t(key: str, **kwargs) -> str:
     return i18n.tr(key, **kwargs)
+
+
+def _grab_set(w) -> None:
+    """Call grab_set(); silently skip if another grab is already active (X11 race)."""
+    try:
+        w.grab_set()
+    except tk.TclError:
+        pass
+
+
+def _is_connection_error(error: Exception) -> bool:
+    """True for errors caused by a disconnected or unresponsive device."""
+    return isinstance(error, (NoDeviceError, ProtocolTimeoutError))
+
+
+def _normalize_calc_path(path: str) -> str:
+    """Absolute calculator path without duplicate or trailing slashes."""
+    return '/' + '/'.join(part for part in path.split('/') if part)
+
+
+def _calc_parent(path: str) -> str:
+    """Folder containing a calculator path."""
+    path = path.rstrip('/')
+    return (path.rsplit('/', 1)[0] or '/') if '/' in path else '/'
+
+
+def _is_valid_name(name: str) -> bool:
+    """True if name can be used for a single calculator file or folder."""
+    return bool(name) and name not in ('.', '..') and '/' not in name and '\\' not in name
 
 
 try:
@@ -42,7 +71,8 @@ class CalcFolderPickerDialog:
         self.dlg.title(title)
         self.dlg.geometry("500x440")
         self.dlg.transient(parent)
-        self.dlg.grab_set()
+        self.dlg.update_idletasks()
+        _grab_set(self.dlg)
         self.dlg.resizable(True, True)
         self.dlg.protocol("WM_DELETE_WINDOW", self._cancel)
 
@@ -100,7 +130,7 @@ class CalcFolderPickerDialog:
         self._navigate(new)
 
     def _navigate_to_entry(self):
-        self._navigate(self._path_var.get().strip() or '/')
+        self._navigate(_normalize_calc_path(self._path_var.get().strip()))
 
     def _navigate(self, path: str):
         self._current_path = path
@@ -121,13 +151,19 @@ class CalcFolderPickerDialog:
                     [f for f in files if f.get('is_dir', False)],
                     key=lambda x: (x.get('name') or '').lower()
                 )
-                self.dlg.after(0, lambda: self._show(dirs))
+                result = lambda: self._show(dirs, path)
             except Exception as e:
-                self.dlg.after(0, lambda msg=str(e): self._show_err(msg))
+                result = lambda msg=str(e): self._show_err(msg, path)
+            try:
+                self.dlg.after(0, result)
+            except (tk.TclError, RuntimeError):
+                pass  # dialog already closed
 
         threading.Thread(target=do, daemon=True).start()
 
-    def _show(self, dirs: list):
+    def _show(self, dirs: list, path: str):
+        if path != self._current_path:
+            return  # the user navigated elsewhere meanwhile
         for item in self._tree.get_children():
             self._tree.delete(item)
         if not dirs:
@@ -142,7 +178,9 @@ class CalcFolderPickerDialog:
             )
             self._tree.insert('', tk.END, text=f"[{name}]", tags=(p,))
 
-    def _show_err(self, msg: str):
+    def _show_err(self, msg: str, path: str):
+        if path != self._current_path:
+            return
         for item in self._tree.get_children():
             self._tree.delete(item)
         self._tree.insert('', tk.END, text=_t('ERROR_PREFIX', msg=msg))
@@ -205,6 +243,9 @@ class FileBrowser:
         self.current_path = "/"
         self.show_hidden = False
         self._destroyed = False
+        # Incremented for every new listing: results of older listings (and
+        # their folder-size calculations) are discarded.
+        self._list_gen = 0
 
         # Internal DnD state
         self._dnd_source_iid: Optional[str] = None
@@ -213,6 +254,7 @@ class FileBrowser:
 
         # Create frame
         self.frame = ttk.Frame(parent)
+        self.frame.bind('<Destroy>', self._on_destroy, add='+')
 
         # ---- Path bar (top) -----------------------------------------------
         self.path_frame = ttk.Frame(self.frame)
@@ -307,6 +349,16 @@ class FileBrowser:
 
         self._update_back_button()
 
+    def _on_destroy(self, event):
+        # Stops background threads from touching (or popping up dialogs
+        # for) a browser that was replaced, e.g. after a language change.
+        if event.widget is self.frame:
+            self._destroyed = True
+
+    def _set_path_entry(self, path: str):
+        self.path_entry.delete(0, tk.END)
+        self.path_entry.insert(0, path)
+
     # -----------------------------------------------------------------------
     # External DnD setup
     # -----------------------------------------------------------------------
@@ -331,18 +383,11 @@ class FileBrowser:
         except Exception:
             paths = [event.data]
 
-        for p in paths:
-            p = p.strip()
-            if not p:
-                continue
-            if os.path.isfile(p):
-                threading.Thread(
-                    target=self._upload_file_path, args=(p,), daemon=True
-                ).start()
-            elif os.path.isdir(p):
-                threading.Thread(
-                    target=self._upload_folder_path, args=(p,), daemon=True
-                ).start()
+        # Runs in the Tk thread: all dropped items are uploaded one after
+        # the other by a single worker, with one progress window.
+        paths = [p.strip() for p in paths]
+        self._upload_paths([p for p in paths
+                            if p and (os.path.isfile(p) or os.path.isdir(p))])
 
     # -----------------------------------------------------------------------
     # Internal DnD (drag within treeview → move to another directory)
@@ -423,8 +468,12 @@ class FileBrowser:
                     ))
             except Exception as e:
                 if not self._destroyed:
-                    self.parent.after(0, lambda msg=str(e): messagebox.showerror(
-                        _t('ERROR'), _t('FAILED_MOVE', name=name, msg=msg)))
+                    # A failed fallback (copy + delete) may have done part of the work
+                    self.parent.after(0, lambda msg=str(e): (
+                        messagebox.showerror(
+                            _t('ERROR'), _t('FAILED_MOVE', name=name, msg=msg)),
+                        self._refresh_after_mutation()
+                    ))
 
         threading.Thread(target=do, daemon=True).start()
 
@@ -548,10 +597,11 @@ class FileBrowser:
                 messagebox.showinfo(_t('INFO'), _t('NAME_NOT_CHANGED'))
             return
         new_name = new_name.strip()
-        if self.current_path in ('/', ''):
-            new_path = f"/{new_name}"
-        else:
-            new_path = f"{self.current_path.rstrip('/')}/{new_name}"
+        if not _is_valid_name(new_name):
+            messagebox.showerror(_t('ERROR'), _t('INVALID_NAME', name=new_name))
+            return
+        parent = _calc_parent(path)
+        new_path = f"/{new_name}" if parent == '/' else f"{parent}/{new_name}"
         self._run_rename(fi, path, new_path, old_name, new_name, item_type)
 
     # -----------------------------------------------------------------------
@@ -561,11 +611,8 @@ class FileBrowser:
     def _go_back(self):
         if self.current_path in ('/', ''):
             return
-        parts = self.current_path.rstrip('/').split('/')
-        new_path = '/'.join(parts[:-1]) or '/'
-        self.current_path = new_path
-        self.path_entry.delete(0, tk.END)
-        self.path_entry.insert(0, self.current_path)
+        self.current_path = _calc_parent(self.current_path)
+        self._set_path_entry(self.current_path)
         self._update_back_button()
         self.refresh()
 
@@ -585,48 +632,54 @@ class FileBrowser:
 
     def _on_path_change(self, event=None):
         """Validate typed path; navigate if it exists, error popup otherwise."""
-        typed = self.path_entry.get().strip() or '/'
+        typed = _normalize_calc_path(self.path_entry.get().strip())
         if not self.device or not self.device.is_open:
             # No device – just navigate anyway (refresh will show error)
             self.current_path = typed
+            self._set_path_entry(typed)
             self._update_back_button()
             self.refresh()
             return
 
         # Show loading immediately
         try:
+            self._list_gen += 1
             for item in self.file_list.get_children():
                 self.file_list.delete(item)
             self.file_list.insert('', tk.END, text=_t('LOADING'), values=("",))
         except tk.TclError:
             return
 
+        gen = self._list_gen
         prev_path = self.current_path
 
         def validate():
             try:
                 files = self.device.list_dir(typed)
                 if not self._destroyed:
-                    self.current_path = typed
-                    self.files = files
-                    self.parent.after(0, lambda: (
-                        self.path_entry.delete(0, tk.END),
-                        self.path_entry.insert(0, typed),
-                        self._update_back_button(),
-                        self._update_file_list()
-                    ))
-            except Exception:
+                    self.parent.after(0, lambda: self._enter_validated_path(gen, typed, files))
+            except Exception as e:
                 if not self._destroyed:
-                    self.parent.after(0, lambda: (
-                        messagebox.showerror(
-                            _t('ERROR'),
-                            _t('FOLDER_NOT_EXISTS', path=typed)),
-                        self.path_entry.delete(0, tk.END),
-                        self.path_entry.insert(0, prev_path),
-                        self._restore_list_after_error()
-                    ))
+                    self.parent.after(0, lambda err=e: self._path_change_failed(
+                        gen, typed, prev_path, err))
 
         threading.Thread(target=validate, daemon=True).start()
+
+    def _enter_validated_path(self, gen: int, path: str, files: List[Dict]):
+        if self._destroyed or gen != self._list_gen:
+            return
+        self.current_path = path
+        self._set_path_entry(path)
+        self._show_listing(gen, files)
+
+    def _path_change_failed(self, gen: int, typed: str, prev_path: str,
+                            error: Exception):
+        if self._destroyed or gen != self._list_gen:
+            return
+        if not _is_connection_error(error):
+            messagebox.showerror(_t('ERROR'), _t('FOLDER_NOT_EXISTS', path=typed))
+        self._set_path_entry(prev_path)
+        self._restore_list_after_error()
 
     def _restore_list_after_error(self):
         """Re-show current (valid) listing after a bad path entry."""
@@ -644,11 +697,8 @@ class FileBrowser:
             display_name = (f"[{name}]" if file_info.get('is_dir', False)
                             else name)
             if display_name == item_text and file_info.get('is_dir', False):
-                new_path = (f"/{name}" if self.current_path in ('/', '')
-                            else f"{self.current_path.rstrip('/')}/{name}")
-                self.current_path = new_path
-                self.path_entry.delete(0, tk.END)
-                self.path_entry.insert(0, self.current_path)
+                self.current_path = self._get_item_path(file_info)
+                self._set_path_entry(self.current_path)
                 self._update_back_button()
                 self.refresh()
                 break
@@ -684,6 +734,7 @@ class FileBrowser:
             if not self.file_list.winfo_exists():
                 self._destroyed = True
                 return
+            self._list_gen += 1
             for item in self.file_list.get_children():
                 self.file_list.delete(item)
             self.files = []
@@ -692,36 +743,40 @@ class FileBrowser:
                                       text=_t('DEVICE_NOT_CONNECTED'), values=("",))
                 self._update_back_button()
                 return
+            self.file_list.insert('', tk.END, text=_t('LOADING'), values=("",))
         except tk.TclError:
             self._destroyed = True
             return
 
+        gen = self._list_gen
+        path = self.current_path
+
         def load_files():
             try:
-                files = self.device.list_dir(self.current_path)
-                self.files = files
+                files = self.device.list_dir(path)
                 if not self._destroyed:
-                    self.parent.after(0, lambda: (
-                        self._update_file_list(),
-                        self._update_back_button()
-                    ))
+                    self.parent.after(0, lambda: self._show_listing(gen, files))
             except Exception as e:
                 if not self._destroyed:
-                    err = str(e)
-                    if ("disconnected" not in err.lower()
-                            and "timeout" not in err.lower()):
-                        self.parent.after(0, lambda msg=err: messagebox.showerror(
-                            _t('ERROR'), _t('FAILED_LIST_FOLDER', msg=msg)))
-                    else:
-                        self.parent.after(0, lambda: (
-                            self._update_file_list_error(),
-                            self._update_back_button()
-                        ))
+                    self.parent.after(0, lambda err=e: self._show_listing_error(gen, err))
 
         threading.Thread(target=load_files, daemon=True).start()
-        for item in self.file_list.get_children():
-            self.file_list.delete(item)
-        self.file_list.insert('', tk.END, text=_t('LOADING'), values=("",))
+
+    def _show_listing(self, gen: int, files: List[Dict]):
+        """Show a listing, unless a newer one was requested meanwhile."""
+        if self._destroyed or gen != self._list_gen:
+            return
+        self.files = files
+        self._update_file_list()
+        self._update_back_button()
+
+    def _show_listing_error(self, gen: int, error: Exception):
+        if self._destroyed or gen != self._list_gen:
+            return
+        self._update_file_list_error(error)
+        self._update_back_button()
+        if not _is_connection_error(error):
+            messagebox.showerror(_t('ERROR'), _t('FAILED_LIST_FOLDER', msg=str(error)))
 
     def _update_file_list(self):
         if self._destroyed:
@@ -737,6 +792,7 @@ class FileBrowser:
                 self.file_list.insert('', tk.END, text=_t('EMPTY'), values=("",))
                 return
 
+            dir_items = []
             for file_info in self.files:
                 try:
                     display_name = (file_info.get('name')
@@ -764,23 +820,26 @@ class FileBrowser:
                         tags=(str(id(file_info)), item_path)
                     )
 
-                    # Auto-calculate directory sizes in background
                     if is_dir:
-                        threading.Thread(
-                            target=self._calculate_and_update_size,
-                            args=(item_id, item_path, True),
-                            daemon=True
-                        ).start()
+                        dir_items.append((item_id, item_path))
 
                 except Exception as e:
                     print(f"DEBUG: Error processing file_info {file_info}: {e}")
                     continue
+
+            # Auto-calculate directory sizes in background
+            if dir_items:
+                threading.Thread(
+                    target=self._calculate_dir_sizes_in_background,
+                    args=(self._list_gen, dir_items),
+                    daemon=True
+                ).start()
         except tk.TclError:
             self._destroyed = True
         except Exception as e:
             print(f"Error updating file list: {e}")
 
-    def _update_file_list_error(self):
+    def _update_file_list_error(self, error: Optional[Exception] = None):
         if self._destroyed:
             return
         try:
@@ -789,9 +848,11 @@ class FileBrowser:
                 return
             for item in self.file_list.get_children():
                 self.file_list.delete(item)
-            self.file_list.insert('', tk.END,
-                                  text=_t('ERROR_DISCONNECTED'),
-                                  values=("",))
+            if error is None or _is_connection_error(error):
+                text = _t('ERROR_DISCONNECTED')
+            else:
+                text = _t('ERROR_PREFIX', msg=str(error))
+            self.file_list.insert('', tk.END, text=text, values=("",))
         except tk.TclError:
             self._destroyed = True
 
@@ -842,11 +903,18 @@ class FileBrowser:
 
         return stop
 
-    def _calculate_dir_size(self, path: str) -> int:
+    def _calculate_dir_size(self, path: str, gen: Optional[int] = None) -> int:
+        """Total size of the files below path.
+
+        With gen, gives up (returning 0) as soon as a newer listing replaced
+        the one the size was requested for.
+        """
         try:
             total = 0
             files = self.device.list_dir(path)
             for fi in files:
+                if self._destroyed or (gen is not None and gen != self._list_gen):
+                    return 0
                 if fi.get('is_dir', False):
                     sub = fi.get('path', '')
                     if not sub:
@@ -854,7 +922,7 @@ class FileBrowser:
                         sub = (f"/{n}" if path in ('/', '')
                                else f"{path.rstrip('/')}/{n}")
                     try:
-                        total += self._calculate_dir_size(sub)
+                        total += self._calculate_dir_size(sub, gen)
                     except Exception:
                         pass
                 else:
@@ -863,27 +931,23 @@ class FileBrowser:
         except Exception:
             return 0
 
-    def _calculate_and_update_size(self, item_id: str, path: str, is_dir: bool):
-        try:
-            if is_dir:
-                size = self._calculate_dir_size(path)
-            else:
-                size = 0
-            if not self._destroyed and self.file_list.winfo_exists():
-                try:
-                    self.file_list.item(item_id)
-                except Exception:
-                    return
-                size_str = self._format_size(size)
-                self.parent.after(0, lambda: self._update_item_size(item_id, size_str))
-        except Exception as e:
-            print(f"Error calculating size for {path}: {e}")
-            if not self._destroyed and self.file_list.winfo_exists():
-                try:
-                    self.file_list.item(item_id)
-                    self.parent.after(0, lambda: self._update_item_size(item_id, "?"))
-                except Exception:
-                    pass
+    def _calculate_dir_sizes_in_background(self, gen: int,
+                                           dir_items: List[Tuple[str, str]]):
+        """Fill the size column of the listed folders, one at a time.
+
+        A single sequential worker per listing keeps the USB link free for
+        the user's operations, and stops when the listing changes.
+        """
+        for item_id, path in dir_items:
+            size = self._calculate_dir_size(path, gen)
+            if self._destroyed or gen != self._list_gen:
+                return
+            size_str = self._format_size(size)
+            try:
+                self.parent.after(
+                    0, lambda iid=item_id, s=size_str: self._update_item_size(iid, s))
+            except (tk.TclError, RuntimeError):
+                return
 
     def _calculate_file_sizes(self):
         """Calculate sizes of files (kept for backward compatibility / tests)."""
@@ -1042,47 +1106,7 @@ class FileBrowser:
 
     def _upload_file_path(self, file_path: str):
         """Upload a local file to the current directory."""
-        file_size = os.path.getsize(file_path)
-        filename = os.path.basename(file_path)
-
-        progress_window = self._make_progress_window(
-            _t('UPLOADING_FILE'), _t('UPLOADING', filename=filename)
-        )
-        pw, status_lbl, progress_var, activity_lbl, stop_animation = progress_window
-
-        def update_progress(sent):
-            if not self._destroyed and pw.winfo_exists():
-                pct = (sent / file_size * 100) if file_size else 0
-                progress_var.set(pct)
-                pw.update_idletasks()
-
-        def upload():
-            try:
-                with open(file_path, 'rb') as f:
-                    data = f.read()
-                dest = (f"/{filename}" if self.current_path in ('/', '')
-                        else f"{self.current_path.rstrip('/')}/{filename}")
-                self.device.write_file(dest, data,
-                                       progress_callback=update_progress)
-                if not self._destroyed and pw.winfo_exists():
-                    pw.after(0, lambda: (
-                        stop_animation(),
-                        pw.destroy(),
-                        messagebox.showinfo(_t('SUCCESS'),
-                                            _t('FILE_UPLOADED')),
-                        self._refresh_after_mutation()
-                    ))
-            except Exception as e:
-                err = str(e)
-                if not self._destroyed and pw.winfo_exists():
-                    pw.after(0, lambda msg=err: (
-                        stop_animation(),
-                        pw.destroy(),
-                        messagebox.showerror(
-                            _t('ERROR'), _t('FAILED_UPLOAD_FILE', msg=msg))
-                    ))
-
-        threading.Thread(target=upload, daemon=True).start()
+        self._upload_paths([file_path])
 
     def upload_folder(self):
         if not self.device or not self.device.is_open:
@@ -1095,89 +1119,199 @@ class FileBrowser:
         self._upload_folder_path(folder_path)
 
     def _upload_folder_path(self, folder_path: str):
-        """Upload a local directory to the current path on the calculator."""
-        dest_path = self.current_path or "/"
-        total_size = 0
-        file_count = 0
-        for root, dirs, files in os.walk(folder_path):
-            for fn in files:
-                fp = os.path.join(root, fn)
-                if os.path.exists(fp) and os.path.isfile(fp):
-                    try:
-                        total_size += os.path.getsize(fp)
-                        file_count += 1
-                    except (OSError, FileNotFoundError):
-                        pass
+        """Upload a local folder, keeping its name, into the current directory."""
+        self._upload_paths([folder_path])
 
-        progress_window = tk.Toplevel(self.parent)
-        progress_window.title(_t('UPLOADING_FOLDER'))
-        progress_window.geometry("500x180")
-        progress_window.transient(self.parent)
-        progress_window.grab_set()
-        progress_window.resizable(False, False)
-        progress_window.protocol("WM_DELETE_WINDOW", lambda: None)
-        progress_window.update_idletasks()
-        x = (progress_window.winfo_screenwidth() // 2) - 250
-        y = (progress_window.winfo_screenheight() // 2) - 90
-        progress_window.geometry(f"500x180+{x}+{y}")
+    def _upload_paths(self, paths: List[str]):
+        """Upload local files and folders into the current directory.
 
-        status_label = ttk.Label(
-            progress_window,
-            text=_t('UPLOADING_FOLDER_STATUS',
-                    name=os.path.basename(folder_path))
-        )
-        status_label.pack(pady=5)
-        current_file_label = ttk.Label(progress_window, text="",
-                                       font=('TkDefaultFont', 9))
-        current_file_label.pack(pady=2)
-        progress_var = tk.DoubleVar()
-        progress_bar = ttk.Progressbar(progress_window, variable=progress_var,
-                                       maximum=100, length=450)
-        progress_bar.pack(pady=5)
-        activity_label = ttk.Label(progress_window, text="")
-        activity_label.pack(pady=2)
-        stop_animation = self._start_in_progress_animation(
-            progress_window, activity_label)
+        A folder keeps its name (``<current>/<folder>/...``), as downloads
+        do.  Must run in the Tk thread; the transfer runs in a worker.
+        """
+        if not paths:
+            return
+        dest_dir = self.current_path or '/'
 
-        def update_progress(current_file, file_num, total_files,
-                            bytes_uploaded, total_bytes):
-            if not self._destroyed and progress_window.winfo_exists():
-                fn = os.path.basename(current_file)
-                current_file_label.config(
-                    text=_t('FILE_PROGRESS', num=file_num, total=total_files,
-                            filename=fn))
-                if total_bytes > 0:
-                    pct = bytes_uploaded / total_bytes * 100
-                    progress_var.set(min(pct, 100))
-                progress_window.update_idletasks()
+        # (local path, remote path, is_dir, number of files, bytes)
+        jobs = []
+        for local in paths:
+            local = os.path.normpath(local)
+            name = os.path.basename(local)
+            remote = (f"/{name}" if dest_dir in ('/', '')
+                      else f"{dest_dir.rstrip('/')}/{name}")
+            if os.path.isdir(local):
+                count = size = 0
+                for root, dirs, files in os.walk(local):
+                    for fn in files:
+                        fp = os.path.join(root, fn)
+                        try:
+                            if os.path.isfile(fp):
+                                size += os.path.getsize(fp)
+                                count += 1
+                        except OSError:
+                            pass
+                jobs.append((local, remote, True, count, size))
+            else:
+                try:
+                    jobs.append((local, remote, False, 1, os.path.getsize(local)))
+                except OSError as e:
+                    messagebox.showerror(_t('ERROR'), _t('FAILED_UPLOAD_FILE', msg=str(e)))
+                    return
+        total_files = sum(job[3] for job in jobs)
+        total_size = sum(job[4] for job in jobs)
+
+        # Uploading replaces calculator files with the same name: ask first
+        existing = {(fi.get('name') or '').lower() for fi in self.files}
+        conflicts = [os.path.basename(job[0]) for job in jobs
+                     if os.path.basename(job[0]).lower() in existing]
+        if conflicts and not messagebox.askyesno(
+                _t('CONFIRM'),
+                _t('UPLOAD_OVERWRITE_CONFIRM', names='\n'.join(conflicts))):
+            return
+
+        single_file = len(jobs) == 1 and not jobs[0][2]
+        if single_file:
+            title = _t('UPLOADING_FILE')
+            status = _t('UPLOADING', filename=os.path.basename(jobs[0][0]))
+        elif len(jobs) == 1:
+            title = _t('UPLOADING_FOLDER')
+            status = _t('UPLOADING_FOLDER_STATUS', name=os.path.basename(jobs[0][0]))
+        else:
+            title = _t('UPLOADING_FOLDER')
+            status = _t('UPLOADING_ITEMS', count=len(jobs))
+
+        window, current_label, progress_var, stop_animation = \
+            self._make_transfer_window(title, status)
+        state = {'label': '', 'bytes': 0}
+
+        def render(st):
+            current_label.config(text=st['label'])
+            if total_size > 0:
+                progress_var.set(min(st['bytes'] / total_size * 100, 100))
+
+        self._poll_progress(window, state, render)
 
         def upload():
+            done_files = done_bytes = 0
+            skipped = []
             try:
-                self.device.upload_directory(
-                    folder_path, dest_path,
-                    progress_callback=update_progress
-                )
-                if not self._destroyed and progress_window.winfo_exists():
-                    progress_window.after(0, lambda: (
-                        stop_animation(),
-                        progress_window.destroy(),
-                        messagebox.showinfo(
-                            _t('SUCCESS'),
-                            _t('FOLDER_UPLOADED', count=file_count)
-                        ),
-                        self._refresh_after_mutation()
-                    ))
+                for local, remote, is_dir, count, size in jobs:
+                    # Runs while the device lock is held: only update state
+                    def progress(current_file, file_num, _total_files, bytes_now,
+                                 _total_bytes, base_files=done_files, base_bytes=done_bytes):
+                        state['label'] = _t('FILE_PROGRESS', num=base_files + file_num,
+                                            total=total_files,
+                                            filename=os.path.basename(current_file))
+                        state['bytes'] = base_bytes + bytes_now
+
+                    if is_dir:
+                        skipped += self.device.upload_directory(
+                            local, remote, progress_callback=progress)
+                    else:
+                        with open(local, 'rb') as f:
+                            data = f.read()
+                        progress(remote, 1, 1, 0, size)
+                        try:
+                            self.device.write_file(
+                                remote, data,
+                                progress_callback=lambda sent, cb=progress, r=remote:
+                                    cb(r, 1, 1, sent, size))
+                        except WriteRejectedError:
+                            if single_file:
+                                raise
+                            skipped.append(local)
+                    done_files += count
+                    done_bytes += size
+
+                uploaded = total_files - len(skipped)
+                if single_file:
+                    msg = _t('FILE_UPLOADED')
+                elif len(jobs) == 1:
+                    msg = _t('FOLDER_UPLOADED', count=uploaded)
+                else:
+                    msg = _t('ITEMS_UPLOADED', count=uploaded)
+                if skipped:
+                    names = [os.path.basename(p) for p in skipped[:10]]
+                    if len(skipped) > 10:
+                        names.append('…')
+                    msg += "\n\n" + _t('FILES_SKIPPED', count=len(skipped),
+                                       names='\n'.join(names))
+                self._finish_transfer(window, stop_animation,
+                                      lambda: messagebox.showinfo(_t('SUCCESS'), msg))
             except Exception as e:
                 err = str(e)
-                if not self._destroyed and progress_window.winfo_exists():
-                    progress_window.after(0, lambda msg=err: (
-                        stop_animation(),
-                        progress_window.destroy(),
-                        messagebox.showerror(
-                            _t('ERROR'), _t('FAILED_UPLOAD_FOLDER', msg=msg))
-                    ))
+                key = 'FAILED_UPLOAD_FILE' if single_file else 'FAILED_UPLOAD_FOLDER'
+                # Refresh anyway: part of the items may have been uploaded
+                self._finish_transfer(window, stop_animation,
+                                      lambda: messagebox.showerror(
+                                          _t('ERROR'), _t(key, msg=err)))
 
         threading.Thread(target=upload, daemon=True).start()
+
+    def _make_transfer_window(self, title: str, status_text: str):
+        """Modal progress window used by uploads and downloads."""
+        window = tk.Toplevel(self.parent)
+        window.title(title)
+        window.geometry("500x180")
+        window.transient(self.parent)
+        window.update_idletasks()
+        _grab_set(window)
+        window.resizable(False, False)
+        window.protocol("WM_DELETE_WINDOW", lambda: None)
+        window.update_idletasks()
+        x = (window.winfo_screenwidth() // 2) - 250
+        y = (window.winfo_screenheight() // 2) - 90
+        window.geometry(f"500x180+{x}+{y}")
+
+        ttk.Label(window, text=status_text).pack(pady=5)
+        current_label = ttk.Label(window, text="", font=('TkDefaultFont', 9))
+        current_label.pack(pady=2)
+        progress_var = tk.DoubleVar()
+        ttk.Progressbar(window, variable=progress_var,
+                        maximum=100, length=450).pack(pady=5)
+        activity_label = ttk.Label(window, text="")
+        activity_label.pack(pady=2)
+        stop_animation = self._start_in_progress_animation(window, activity_label)
+        return window, current_label, progress_var, stop_animation
+
+    def _poll_progress(self, window: tk.Toplevel, state: Dict, render):
+        """Show, from the Tk thread, the progress a worker stores in state.
+
+        Progress callbacks run while the device lock is held, so they must
+        not call Tk: the Tk thread may itself be waiting for that lock (e.g.
+        when switching device), which would deadlock both threads.
+        """
+        def tick():
+            try:
+                if self._destroyed or not window.winfo_exists():
+                    return
+                render(state)
+                window.after(100, tick)
+            except tk.TclError:
+                pass
+
+        tick()
+
+    def _finish_transfer(self, window: tk.Toplevel, stop_animation, show_result,
+                         refresh: bool = True):
+        """Called by a worker: close the progress window and show the outcome."""
+        if self._destroyed:
+            return
+
+        def done():
+            stop_animation()
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
+            show_result()
+            if refresh:
+                self._refresh_after_mutation()
+
+        try:
+            self.parent.after(0, done)
+        except (tk.TclError, RuntimeError):
+            pass
 
     # -----------------------------------------------------------------------
     # Download (unified)
@@ -1228,96 +1362,53 @@ class FileBrowser:
             return
 
         n_total = len(items)
-        progress_window = tk.Toplevel(self.parent)
-        progress_window.title(_t('DOWNLOADING'))
-        progress_window.geometry("500x180")
-        progress_window.transient(self.parent)
-        progress_window.grab_set()
-        progress_window.resizable(False, False)
-        progress_window.protocol("WM_DELETE_WINDOW", lambda: None)
-        progress_window.update_idletasks()
-        x = (progress_window.winfo_screenwidth() // 2) - 250
-        y = (progress_window.winfo_screenheight() // 2) - 90
-        progress_window.geometry(f"500x180+{x}+{y}")
+        window, current_label, progress_var, stop_animation = \
+            self._make_transfer_window(_t('DOWNLOADING'),
+                                       _t('DOWNLOADING_ITEMS', count=n_total))
+        state = {'label': '', 'pct': 0.0}
 
-        status_label = ttk.Label(
-            progress_window,
-            text=_t('DOWNLOADING_ITEMS', count=n_total)
-        )
-        status_label.pack(pady=5)
-        current_label = ttk.Label(progress_window, text="",
-                                  font=('TkDefaultFont', 9))
-        current_label.pack(pady=2)
-        progress_var = tk.DoubleVar()
-        progress_bar = ttk.Progressbar(progress_window,
-                                       variable=progress_var,
-                                       maximum=100, length=450)
-        progress_bar.pack(pady=5)
-        activity_label = ttk.Label(progress_window, text="")
-        activity_label.pack(pady=2)
-        stop_animation = self._start_in_progress_animation(
-            progress_window, activity_label)
+        def render(st):
+            current_label.config(text=st['label'])
+            progress_var.set(st['pct'])
+
+        self._poll_progress(window, state, render)
 
         def download():
             done = 0
             try:
                 for idx, (path, fi) in enumerate(items):
-                    name = fi.get('name', path.split('/')[-1])
-                    is_dir = fi.get('is_dir', False)
-                    if not self._destroyed and progress_window.winfo_exists():
-                        progress_window.after(
-                            0,
-                            lambda nm=name, i=idx + 1: (
-                                current_label.config(
-                                    text=_t('DOWNLOAD_ITEM', num=i, total=n_total, name=nm)),
-                                progress_var.set((i - 1) / n_total * 100)
-                            )
-                        )
-                    if is_dir:
-                        # Create a subfolder at destination preserving the name
-                        sub_dest = os.path.join(dest_dir, name)
-
+                    name = check_local_name(fi.get('name', path.split('/')[-1]))
+                    state['label'] = _t('DOWNLOAD_ITEM', num=idx + 1, total=n_total, name=name)
+                    state['pct'] = idx / n_total * 100
+                    if fi.get('is_dir', False):
+                        # Runs while the device lock is held: only update state
                         def dir_progress(cur_file, fn, tf, bd, tb):
-                            if not self._destroyed and progress_window.winfo_exists():
-                                nm2 = cur_file.split('/')[-1]
-                                progress_window.after(
-                                    0,
-                                    lambda n2=nm2:
-                                        current_label.config(
-                                            text=_t('DOWNLOAD_SUBFILE', name=n2))
-                                )
+                            state['label'] = _t('DOWNLOAD_SUBFILE', name=cur_file.split('/')[-1])
 
+                        # Create a subfolder at destination preserving the name
                         self.device.download_directory(
-                            path, sub_dest,
+                            path, os.path.join(dest_dir, name),
                             progress_callback=dir_progress
                         )
                     else:
                         data = self.device.read_file(path)
-                        out = os.path.join(dest_dir, name)
-                        with open(out, 'wb') as f:
+                        with open(os.path.join(dest_dir, name), 'wb') as f:
                             f.write(data)
                     done += 1
 
-                if not self._destroyed and progress_window.winfo_exists():
-                    progress_window.after(0, lambda: (
-                        stop_animation(),
-                        progress_var.set(100),
-                        progress_window.destroy(),
-                        messagebox.showinfo(
-                            _t('SUCCESS'),
-                            _t('ITEMS_DOWNLOADED', count=done)
-                        ),
-                        self.refresh() if not self._destroyed else None
-                    ))
+                # Downloads do not change the calculator: no refresh needed
+                self._finish_transfer(
+                    window, stop_animation,
+                    lambda: messagebox.showinfo(
+                        _t('SUCCESS'), _t('ITEMS_DOWNLOADED', count=done)),
+                    refresh=False)
             except Exception as e:
                 err = str(e)
-                if not self._destroyed and progress_window.winfo_exists():
-                    progress_window.after(0, lambda msg=err: (
-                        stop_animation(),
-                        progress_window.destroy(),
-                        messagebox.showerror(
-                            _t('ERROR'), _t('FAILED_DOWNLOAD', msg=msg))
-                    ))
+                self._finish_transfer(
+                    window, stop_animation,
+                    lambda: messagebox.showerror(
+                        _t('ERROR'), _t('FAILED_DOWNLOAD', msg=err)),
+                    refresh=False)
 
         threading.Thread(target=download, daemon=True).start()
 
@@ -1349,7 +1440,8 @@ class FileBrowser:
         progress_window.title(_t('DELETING_ITEMS'))
         progress_window.geometry("500x150")
         progress_window.transient(self.parent)
-        progress_window.grab_set()
+        progress_window.update_idletasks()
+        _grab_set(progress_window)
         progress_window.resizable(False, False)
         progress_window.protocol("WM_DELETE_WINDOW", lambda: None)
         progress_window.update_idletasks()
@@ -1426,10 +1518,12 @@ class FileBrowser:
             except Exception as e:
                 err = str(e)
                 if not self._destroyed and progress_window.winfo_exists():
+                    # Some items may have been deleted before the error
                     progress_window.after(0, lambda msg=err: (
                         progress_window.destroy(),
                         messagebox.showerror(
-                            _t('ERROR'), _t('FAILED_DELETE_FILES', msg=msg))
+                            _t('ERROR'), _t('FAILED_DELETE_FILES', msg=msg)),
+                        self._refresh_after_mutation()
                     ))
 
         threading.Thread(target=delete, daemon=True).start()
@@ -1441,7 +1535,11 @@ class FileBrowser:
     def create_directory(self):
         name = simpledialog.askstring(
             _t('NEW_FOLDER'), _t('NEW_FOLDER_PROMPT'))
-        if not name:
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        if not _is_valid_name(name):
+            messagebox.showerror(_t('ERROR'), _t('INVALID_NAME', name=name))
             return
         new_path = (f"/{name}" if self.current_path in ('/', '')
                     else f"{self.current_path.rstrip('/')}/{name}")
@@ -1500,7 +1598,8 @@ class FileBrowser:
         progress_window.title(_t('COPYING'))
         progress_window.geometry("400x150")
         progress_window.transient(self.parent)
-        progress_window.grab_set()
+        progress_window.update_idletasks()
+        _grab_set(progress_window)
         progress_window.protocol("WM_DELETE_WINDOW", lambda: None)
         progress_window.update_idletasks()
         x = (progress_window.winfo_screenwidth() // 2) - 200
@@ -1563,11 +1662,13 @@ class FileBrowser:
             except Exception as e:
                 err = str(e)
                 if not self._destroyed and progress_window.winfo_exists():
+                    # Some items may have been copied before the error
                     progress_window.after(0, lambda msg=err: (
                         stop_animation(),
                         progress_window.destroy(),
                         messagebox.showerror(
-                            _t('ERROR'), _t('FAILED_COPY_ITEMS', msg=msg))
+                            _t('ERROR'), _t('FAILED_COPY_ITEMS', msg=msg)),
+                        self._refresh_after_mutation()
                     ))
 
         threading.Thread(target=copy, daemon=True).start()
@@ -1606,7 +1707,8 @@ class FileBrowser:
         progress_window.title(_t('MOVING'))
         progress_window.geometry("400x150")
         progress_window.transient(self.parent)
-        progress_window.grab_set()
+        progress_window.update_idletasks()
+        _grab_set(progress_window)
         progress_window.protocol("WM_DELETE_WINDOW", lambda: None)
         progress_window.update_idletasks()
         x = (progress_window.winfo_screenwidth() // 2) - 200
@@ -1666,10 +1768,12 @@ class FileBrowser:
             except Exception as e:
                 err = str(e)
                 if not self._destroyed and progress_window.winfo_exists():
+                    # Some items may have been moved before the error
                     progress_window.after(0, lambda msg=err: (
                         progress_window.destroy(),
                         messagebox.showerror(
-                            _t('ERROR'), _t('FAILED_MOVE_ITEMS', msg=msg))
+                            _t('ERROR'), _t('FAILED_MOVE_ITEMS', msg=msg)),
+                        self._refresh_after_mutation()
                     ))
 
         threading.Thread(target=move, daemon=True).start()
@@ -1702,9 +1806,12 @@ class FileBrowser:
         if new_name == old_name:
             messagebox.showinfo(_t('INFO'), _t('NAME_NOT_CHANGED'))
             return
+        if not _is_valid_name(new_name):
+            messagebox.showerror(_t('ERROR'), _t('INVALID_NAME', name=new_name))
+            return
 
-        new_path = (f"/{new_name}" if self.current_path in ('/', '')
-                    else f"{self.current_path.rstrip('/')}/{new_name}")
+        parent = _calc_parent(path)
+        new_path = f"/{new_name}" if parent == '/' else f"{parent}/{new_name}"
         self._run_rename(fi, path, new_path, old_name, new_name, item_type)
 
     def _ctx_delete(self, fi: Dict):
@@ -1735,8 +1842,12 @@ class FileBrowser:
                     ))
             except Exception as e:
                 if not self._destroyed:
-                    self.parent.after(0, lambda msg=str(e): messagebox.showerror(
-                        _t('ERROR'), _t('FAILED_DELETE_ITEM', name=name, msg=msg)))
+                    # A folder may have been partially deleted
+                    self.parent.after(0, lambda msg=str(e): (
+                        messagebox.showerror(
+                            _t('ERROR'), _t('FAILED_DELETE_ITEM', name=name, msg=msg)),
+                        self._refresh_after_mutation()
+                    ))
 
         threading.Thread(target=do, daemon=True).start()
 
@@ -1746,7 +1857,8 @@ class FileBrowser:
         progress_window.title(_t('RENAMING'))
         progress_window.geometry("400x120")
         progress_window.transient(self.parent)
-        progress_window.grab_set()
+        progress_window.update_idletasks()
+        _grab_set(progress_window)
         progress_window.protocol("WM_DELETE_WINDOW", lambda: None)
 
         ttk.Label(
@@ -1774,41 +1886,15 @@ class FileBrowser:
             except Exception as e:
                 err = str(e)
                 if not self._destroyed and progress_window.winfo_exists():
+                    # A failed fallback (copy + delete) may have done part of the work
                     progress_window.after(0, lambda msg=err: (
                         progress_window.destroy(),
                         messagebox.showerror(
-                            _t('ERROR'), _t('FAILED_RENAME', item_type=item_type, msg=msg))
+                            _t('ERROR'), _t('FAILED_RENAME', item_type=item_type, msg=msg)),
+                        self._refresh_after_mutation()
                     ))
 
         threading.Thread(target=rename, daemon=True).start()
-
-    # -----------------------------------------------------------------------
-    # Progress window factory
-    # -----------------------------------------------------------------------
-
-    def _make_progress_window(self, title: str, status_text: str):
-        pw = tk.Toplevel(self.parent)
-        pw.title(title)
-        pw.geometry("400x120")
-        pw.transient(self.parent)
-        pw.grab_set()
-        pw.resizable(False, False)
-        pw.protocol("WM_DELETE_WINDOW", lambda: None)
-        pw.update_idletasks()
-        x = (pw.winfo_screenwidth() // 2) - 200
-        y = (pw.winfo_screenheight() // 2) - 60
-        pw.geometry(f"400x120+{x}+{y}")
-
-        status_lbl = ttk.Label(pw, text=status_text)
-        status_lbl.pack(pady=10)
-        progress_var = tk.DoubleVar()
-        ttk.Progressbar(pw, variable=progress_var,
-                        maximum=100, length=350).pack(pady=5)
-        activity_lbl = ttk.Label(pw, text="")
-        activity_lbl.pack(pady=5)
-        stop_animation = self._start_in_progress_animation(pw, activity_lbl)
-
-        return pw, status_lbl, progress_var, activity_lbl, stop_animation
 
 
 # ---------------------------------------------------------------------------
@@ -1826,6 +1912,7 @@ class CalculatorInfo:
         self._destroyed = False
 
         self.frame = ttk.LabelFrame(parent, text=_t('CALCULATOR_INFO'))
+        self.frame.bind('<Destroy>', self._on_destroy, add='+')
 
         self.name_label = ttk.Label(self.frame, text=_t('NAME_LABEL'),
                                     font=('Arial', 12, 'bold'))
@@ -1852,7 +1939,13 @@ class CalculatorInfo:
         self.info: Optional[Dict] = None
         self.refresh()
 
+    def _on_destroy(self, event):
+        if event.widget is self.frame:
+            self._destroyed = True
+
     def refresh(self):
+        if self._destroyed:
+            return
         if not self.device or not self.device.is_open:
             self.name_label.config(text=_t('NAME_NOT_CONNECTED'))
             return
@@ -2021,9 +2114,10 @@ class MainWindow:
                                          width=30)
         self.device_combo.pack(padx=5, pady=5)
         self.device_combo.bind('<<ComboboxSelected>>', self._on_device_select)
+        # Explicit refresh: also reconnects to the device (USB reset)
         self.device_refresh_btn = ttk.Button(
             device_frame, text=_t('REFRESH'),
-            command=self._enumerate_devices)
+            command=lambda: self._enumerate_devices(force_reopen=True))
         self.device_refresh_btn.pack(pady=5)
 
         self.calc_info_frame = ttk.Frame(left_panel)
@@ -2050,7 +2144,6 @@ class MainWindow:
         self._reload_gui()
 
     def _reload_gui(self):
-        device_idx = self.device_combo.current()
         current_path = '/'
         if hasattr(self, 'file_browser') and self.file_browser:
             current_path = self.file_browser.current_path
@@ -2059,17 +2152,18 @@ class MainWindow:
             widget.destroy()
 
         self._create_ui()
-        self._enumerate_devices(select_index=device_idx if device_idx >= 0 else None)
+        # Keeps the device in use selected, without reopening it
+        self._enumerate_devices()
 
-        if (hasattr(self, 'file_browser') and self.file_browser
+        if (self._device_ui_alive()
                 and self.current_device and self.current_device.is_open):
             self.file_browser.current_path = current_path
-            self.file_browser.path_entry.delete(0, tk.END)
-            self.file_browser.path_entry.insert(0, current_path)
+            self.file_browser._set_path_entry(current_path)
             self.file_browser._update_back_button()
             self.file_browser.refresh()
 
-    def _enumerate_devices(self, select_index: Optional[int] = None):
+    def _enumerate_devices(self, select_index: Optional[int] = None,
+                           force_reopen: bool = False):
         self.status_bar.config(text=_t('ENUMERATING_DEVICES'))
         devices = self.device_manager.enumerate_devices()
         self.devices = {}
@@ -2086,16 +2180,34 @@ class MainWindow:
             device_names.append(name)
         self.device_combo['values'] = device_names
         if device_names:
-            idx = select_index if select_index is not None else 0
-            if idx >= len(device_names):
-                idx = 0
+            if select_index is None:
+                # Keep the device in use selected when other devices come and go
+                keys = list(self.devices.keys())
+                current = self.current_device
+                current_key = (current.bus_number, current.address) if current else None
+                select_index = keys.index(current_key) if current_key in keys else 0
+            idx = select_index if select_index < len(device_names) else 0
             self.device_combo.current(idx)
-            self._on_device_select()
             self.status_bar.config(text=_t('FOUND_DEVICES', count=len(devices)))
+            self._on_device_select(force_reopen=force_reopen)
         else:
+            if self.current_device:
+                # The calculator was unplugged: clear its panels
+                self.current_device = None
+                self._update_ui()
             self.status_bar.config(text=_t('NO_DEVICES_FOUND'))
 
-    def _on_device_select(self, event=None):
+    def _device_ui_alive(self) -> bool:
+        browser = getattr(self, 'file_browser', None)
+        return browser is not None and not browser._destroyed
+
+    def _connected_status(self, dev_info: DeviceInfo) -> str:
+        text = _t('CONNECTED_TO', name=dev_info.name)
+        if dev_info.is_cx_ii:
+            text += " – " + _t('CX2_NOT_SUPPORTED')
+        return text
+
+    def _on_device_select(self, event=None, force_reopen: bool = False):
         selection = self.device_combo.current()
         if selection < 0:
             return
@@ -2103,10 +2215,18 @@ class MainWindow:
         if selection >= len(device_list):
             return
         dev_info = device_list[selection]
-        if self.current_device:
-            self.current_device.close()
-        self.current_device = self.device_manager.get_device(
+        device = self.device_manager.get_device(
             dev_info.bus_number, dev_info.address)
+        if (device is not None and device is self.current_device
+                and device.is_open and not force_reopen
+                and self._device_ui_alive()):
+            # Already connected to this device: reopening it would reset the
+            # calculator's USB link and rebuild the UI for nothing
+            self.status_bar.config(text=self._connected_status(dev_info))
+            return
+        if self.current_device and (self.current_device is not device or force_reopen):
+            self.current_device.close()
+        self.current_device = device
         if not self.current_device:
             self.status_bar.config(text=_t('DEVICE_NOT_FOUND'))
             return
@@ -2114,7 +2234,7 @@ class MainWindow:
             self.status_bar.config(text=_t('DEVICE_REQUIRES_DRIVERS'))
             return
         if self.current_device.open():
-            self.status_bar.config(text=_t('CONNECTED_TO', name=dev_info.name))
+            self.status_bar.config(text=self._connected_status(dev_info))
             self._update_ui()
         else:
             self.status_bar.config(text=_t('FAILED_OPEN_DEVICE'))

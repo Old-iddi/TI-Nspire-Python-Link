@@ -13,17 +13,18 @@ fi
 # shellcheck source=/dev/null
 source "$VENV/bin/activate"
 
-install_offline() {
-    if [ ! -d "$OFFLINE_DIR" ] || [ -z "$(find "$OFFLINE_DIR" -maxdepth 1 \( -name '*.whl' -o -name '*.tar.gz' \) -print -quit 2>/dev/null)" ]; then
-        echo "Errore: $OFFLINE_DIR assente o vuota. Impossibile installare offline." >&2
-        echo "Scarica le librerie con: pip download -r requirements.txt -d $OFFLINE_DIR" >&2
-        exit 1
-    fi
-    pip install --no-index --find-links="$OFFLINE_DIR" -r requirements.txt
+has_offline_libraries() {
+    [ -d "$OFFLINE_DIR" ] && [ -n "$(find "$OFFLINE_DIR" -maxdepth 1 \( -name '*.whl' -o -name '*.tar.gz' \) -print -quit 2>/dev/null)" ]
 }
 
-if pip install --no-index --find-links="$OFFLINE_DIR" -r requirements.txt --dry-run --disable-pip-version-check 2>&1 | grep -qE '^Would install'; then
-    install_offline
+if has_offline_libraries; then
+    # Installs only what is missing or does not satisfy requirements.txt
+    # (nothing when the environment is already up to date); never uses PyPI.
+    pip install --no-index --find-links="$OFFLINE_DIR" -r requirements.txt --disable-pip-version-check
+elif ! python -c "import usb, tkinterdnd2" >/dev/null 2>&1; then
+    echo "Errore: $OFFLINE_DIR assente o vuota. Impossibile installare offline." >&2
+    echo "Scarica le librerie con: pip download -r requirements.txt -d $OFFLINE_DIR" >&2
+    exit 1
 fi
 
 python main.py
