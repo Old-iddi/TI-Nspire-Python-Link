@@ -19,7 +19,7 @@ A further advantage of writing the application in **Python** is that it can run 
 - **Multi-select operations** for batch work
 - **Automatic directory size calculation** in the file list
 - **Modification date** column (see the note below)
-- **Backup** of the whole calculator to a `.zip` archive and **restore** from it (buttons in the calculator panel). The restore asks for confirmation, checks the free space first and replaces only the files with the same name, leaving everything else untouched. Only `.tns` files are saved: they are the only files the calculator accepts back. System files such as `NspireLogs.zip` are left out and listed at the end
+- **Backup** of the whole calculator to a `.zip` archive and **restore** from it (buttons in the calculator panel). The restore asks for confirmation, checks the free space first and replaces only the files with the same name, leaving everything else untouched. Both can be interrupted with the Stop button of the progress window: a stopped backup leaves no file on the computer, a stopped restore keeps the files already copied to the calculator (the file in transfer is always finished first). Only `.tns` files are saved: they are the only files the calculator accepts back. System files such as `NspireLogs.zip` are left out and listed at the end
 
 ### Drag and drop
 When [tkinterdnd2](https://github.com/pmgagne/tkinterdnd2) is installed (included in `requirements.txt`):

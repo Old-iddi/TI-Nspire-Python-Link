@@ -238,6 +238,13 @@ RESTORE_CONFIRM = (
 RESTORING = "Restoring the backup"
 RESTORE_DONE = "Backup restored!\n\n{count} file(s) copied to the calculator."
 RESTORE_FAILED = "The backup could not be restored: {msg}"
+STOP_OPERATION = "Stop"
+STOPPING_OPERATION = "Stopping after the file in transfer…"
+BACKUP_CANCELLED = "Backup stopped.\n\nNo backup file was saved on the computer."
+RESTORE_CANCELLED = (
+    "Restore stopped.\n\n{count} file(s) had already been copied to the calculator "
+    "and were left there."
+)
 
 # Screenshot panel – live view, recording, quick save, clipboard
 SCREEN_OPTIONS = "⚙ Options"

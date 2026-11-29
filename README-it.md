@@ -19,7 +19,7 @@ Un ulteriore vantaggio dello sviluppo dell'applicazione in **Python** è la poss
 - **Operazioni con selezione multipla** per lavori in batch
 - **Calcolo automatico della dimensione delle directory** nell'elenco file
 - Colonna con la **data di modifica** (vedi la nota più sotto)
-- **Backup** dell'intera calcolatrice in un archivio `.zip` e **ripristino** da esso (pulsanti nel pannello della calcolatrice). Il ripristino chiede conferma, controlla prima lo spazio libero e sostituisce solo i file con lo stesso nome, lasciando intatto tutto il resto. Vengono salvati solo i file `.tns`, gli unici che la calcolatrice accetta indietro. I file di sistema come `NspireLogs.zip` vengono esclusi ed elencati alla fine
+- **Backup** dell'intera calcolatrice in un archivio `.zip` e **ripristino** da esso (pulsanti nel pannello della calcolatrice). Il ripristino chiede conferma, controlla prima lo spazio libero e sostituisce solo i file con lo stesso nome, lasciando intatto tutto il resto. Entrambi si possono interrompere con il pulsante Interrompi della finestra di avanzamento: un backup interrotto non lascia nessun file sul computer, un ripristino interrotto lascia sulla calcolatrice i file già copiati (il file in trasferimento viene sempre completato). Vengono salvati solo i file `.tns`, gli unici che la calcolatrice accetta indietro. I file di sistema come `NspireLogs.zip` vengono esclusi ed elencati alla fine
 
 ### Trascinamento (drag and drop)
 Quando [tkinterdnd2](https://github.com/pmgagne/tkinterdnd2) è installato (incluso in `requirements.txt`):

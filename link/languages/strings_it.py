@@ -238,6 +238,13 @@ RESTORE_CONFIRM = (
 RESTORING = "Ripristino del backup in corso"
 RESTORE_DONE = "Backup ripristinato!\n\n{count} file copiati sulla calcolatrice."
 RESTORE_FAILED = "Non è stato possibile ripristinare il backup: {msg}"
+STOP_OPERATION = "Interrompi"
+STOPPING_OPERATION = "Interruzione dopo il file in trasferimento…"
+BACKUP_CANCELLED = "Backup interrotto.\n\nNessun file di backup è stato salvato sul computer."
+RESTORE_CANCELLED = (
+    "Ripristino interrotto.\n\n{count} file erano già stati copiati sulla calcolatrice "
+    "e sono stati lasciati."
+)
 
 # Pannello schermata – diretta, registrazione, salvataggio rapido, appunti
 SCREEN_OPTIONS = "⚙ Opzioni"

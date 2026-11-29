@@ -10,7 +10,7 @@ from typing import Callable, Optional, List, Dict, Tuple
 
 from .usb_device import (PID_CX2, DeviceManager, DeviceInfo, NspireDevice, NoDeviceError,
                          ProtocolTimeoutError, WriteRejectedError, check_local_name,
-                         is_protected_file)
+                         is_protected_file, OperationCancelled)
 from .languages import i18n
 from . import clipboard
 from .live_view import LiveView
@@ -1318,15 +1318,18 @@ class FileBrowser:
         if not path:
             return
 
+        cancel = threading.Event()
         window, current_label, progress_bar, stop_animation = \
-            self._make_transfer_window(_t('BACKUP_TITLE'), _t('BACKING_UP'))
+            self._make_transfer_window(_t('BACKUP_TITLE'), _t('BACKING_UP'), cancel)
         state = {'label': '', 'pct': 0.0}
 
         def render(st):
-            current_label.config(text=st['label'])
+            current_label.config(text=_t('STOPPING_OPERATION') if cancel.is_set()
+                                 else st['label'])
             progress_bar.configure(value=st['pct'])
 
         self._poll_progress(window, state, render)
+        self.transfer_window = window   # for the tests
 
         def progress(current, num, total, done, total_bytes):
             state['label'] = _t('FILE_PROGRESS', num=num, total=total,
@@ -1336,7 +1339,8 @@ class FileBrowser:
 
         def backup():
             try:
-                summary = self.device.backup_to_zip(path, progress_callback=progress)
+                summary = self.device.backup_to_zip(path, progress_callback=progress,
+                                                    cancel=cancel)
                 msg = _t('BACKUP_DONE', files=summary['files'],
                          folders=summary['folders'], path=path)
                 if summary['skipped']:
@@ -1347,6 +1351,11 @@ class FileBrowser:
                               files='\n'.join(shown))
                 self._finish_transfer(window, stop_animation,
                                       lambda: messagebox.showinfo(_t('SUCCESS'), msg),
+                                      refresh=False)
+            except OperationCancelled:
+                self._finish_transfer(window, stop_animation,
+                                      lambda: messagebox.showinfo(
+                                          _t('INFO'), _t('BACKUP_CANCELLED')),
                                       refresh=False)
             except Exception as e:
                 err = str(e)
@@ -1382,15 +1391,18 @@ class FileBrowser:
                    size=_format_bytes(contents['bytes']))):
             return
 
+        cancel = threading.Event()
         window, current_label, progress_bar, stop_animation = \
-            self._make_transfer_window(_t('RESTORE_TITLE'), _t('RESTORING'))
+            self._make_transfer_window(_t('RESTORE_TITLE'), _t('RESTORING'), cancel)
         state = {'label': '', 'pct': 0.0}
 
         def render(st):
-            current_label.config(text=st['label'])
+            current_label.config(text=_t('STOPPING_OPERATION') if cancel.is_set()
+                                 else st['label'])
             progress_bar.configure(value=st['pct'])
 
         self._poll_progress(window, state, render)
+        self.transfer_window = window   # for the tests
 
         def progress(current, num, total, done, total_bytes):
             state['label'] = _t('FILE_PROGRESS', num=num, total=total,
@@ -1400,7 +1412,8 @@ class FileBrowser:
 
         def restore():
             try:
-                skipped = self.device.restore_from_zip(path, progress_callback=progress)
+                skipped = self.device.restore_from_zip(path, progress_callback=progress,
+                                                       cancel=cancel)
                 msg = _t('RESTORE_DONE', count=len(contents['files']) - len(skipped))
                 if skipped:
                     names = [p.rsplit('/', 1)[-1] for p in skipped[:10]]
@@ -1410,6 +1423,11 @@ class FileBrowser:
                                        names='\n'.join(names))
                 self._finish_transfer(window, stop_animation,
                                       lambda: messagebox.showinfo(_t('SUCCESS'), msg))
+            except OperationCancelled as stopped:
+                msg = _t('RESTORE_CANCELLED', count=len(stopped.done))
+                # Refresh: the files already restored stay on the calculator
+                self._finish_transfer(window, stop_animation,
+                                      lambda: messagebox.showinfo(_t('INFO'), msg))
             except Exception as e:
                 err = str(e)
                 # Refresh anyway: part of the backup may have been restored
@@ -1419,8 +1437,13 @@ class FileBrowser:
 
         threading.Thread(target=restore, daemon=True).start()
 
-    def _make_transfer_window(self, title: str, status_text: str):
-        """Modal progress window used by uploads and downloads."""
+    def _make_transfer_window(self, title: str, status_text: str,
+                              cancel: Optional[threading.Event] = None):
+        """Modal progress window used by uploads and downloads.
+
+        With cancel, a Stop button sets it (the worker stops before the next
+        file) and window.stop_btn is that button.
+        """
         window = tk.Toplevel(self.parent)
         window.title(title)
         window.geometry("500x180")
@@ -1442,6 +1465,13 @@ class FileBrowser:
         activity_label = ttk.Label(window, text="")
         activity_label.pack(pady=2)
         stop_animation = self._start_in_progress_animation(window, activity_label)
+        if cancel is not None:
+            def stop():
+                cancel.set()
+                window.stop_btn.config(state=tk.DISABLED)
+                current_label.config(text=_t('STOPPING_OPERATION'))
+            window.stop_btn = ttk.Button(window, text=_t('STOP_OPERATION'), command=stop)
+            window.stop_btn.pack(pady=(4, 0))
         return window, current_label, progress_bar, stop_animation
 
     def _poll_progress(self, window: tk.Toplevel, state: Dict, render):
