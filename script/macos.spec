@@ -1,10 +1,14 @@
 import platform
 import shutil
+import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_submodules
 
 root = Path(SPECPATH).parent
+sys.path.insert(0, str(root / "script/macos"))
+from bundle_version import bundle_versions
+
 name = "TI-Nspire Python Link"
 ffmpeg = shutil.which("ffmpeg")
 if not ffmpeg:
@@ -34,6 +38,7 @@ BUNDLE(
     name=name + ".app",
     bundle_identifier="io.github.depaolaluigi123.ti-nspire-python-link",
     info_plist={
+        **bundle_versions(),
         "LSMinimumSystemVersion": ".".join(platform.mac_ver()[0].split(".")[:2]),
         "NSMicrophoneUsageDescription": "Include microphone audio in calculator screen recordings.",
     },

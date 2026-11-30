@@ -8,6 +8,8 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+from bundle_version import bundle_versions
+
 scripts = Path(__file__).resolve().parent
 root = scripts.parents[1]
 build = root / "build/universal"
@@ -27,6 +29,7 @@ def output(*args):
 
 
 def build_bundle(app):
+    versions = bundle_versions()
     contents = app / "Contents"
     resources = contents / "Resources"
     frameworks = contents / "Frameworks"
@@ -106,7 +109,7 @@ def build_bundle(app):
 
     info = dict(CFBundleExecutable=name, CFBundleName=name, CFBundlePackageType="APPL",
                 CFBundleIdentifier="io.github.depaolaluigi123.ti-nspire-python-link",
-                CFBundleVersion="1", CFBundleIconFile="PythonApplet.icns", LSMinimumSystemVersion="10.14",
+                **versions, CFBundleIconFile="PythonApplet.icns", LSMinimumSystemVersion="10.14",
                 LSMinimumSystemVersionByArchitecture=targets, NSHighResolutionCapable=True,
                 NSMicrophoneUsageDescription="Include microphone audio in calculator screen recordings.")
     with (contents / "Info.plist").open("wb") as stream:
