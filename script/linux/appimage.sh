@@ -1,0 +1,54 @@
+#!/bin/bash
+# Pack the built application folder into a single AppImage file.
+# Usage: appimage.sh <application folder> <output file>
+# Runs in the build container. An AppImage is the type 2 runtime followed by a
+# SquashFS image of the application: the runtime is a pinned download and the
+# image is made here, so no other tool is needed.
+set -euo pipefail
+app="$1"
+output="$2"
+scripts="$(dirname "$(readlink -f "$0")")"
+version=20251108
+case "$(uname -m)" in
+    x86_64)  arch=x86_64;  sha=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d ;;
+    aarch64) arch=aarch64; sha=00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444 ;;
+    *) echo "No AppImage runtime for $(uname -m)." >&2; exit 1 ;;
+esac
+
+cache=/src/build/linux/appimage
+mkdir -p "$cache"
+runtime="$cache/runtime-$arch-$version"
+if [[ ! -f "$runtime" ]]; then
+    curl --fail --location --retry 2 --output "$runtime.partial" \
+        "https://github.com/AppImage/type2-runtime/releases/download/$version/runtime-$arch"
+    mv "$runtime.partial" "$runtime"
+fi
+echo "$sha  $runtime" | sha256sum -c - >/dev/null
+
+appdir="$cache/AppDir"
+rm -rf "$appdir"
+mkdir -p "$appdir/usr/lib"
+cp -a "$app" "$appdir/usr/lib/"
+cp "$scripts/../../assets/icon.png" "$appdir/ti-nspire-python-link.png"
+cp "$scripts/../../assets/icon.png" "$appdir/.DirIcon"
+cat > "$appdir/ti-nspire-python-link.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=TI-Nspire Python Link
+Comment=Manage and control a TI-Nspire calculator over USB
+Exec=TI-Nspire-Python-Link
+Icon=ti-nspire-python-link
+Categories=Utility;Education;
+Terminal=false
+EOF
+cat > "$appdir/AppRun" <<'EOF'
+#!/bin/sh
+here="$(dirname "$(readlink -f "$0")")"
+exec "$here/usr/lib/TI-Nspire-Python-Link/TI-Nspire-Python-Link" "$@"
+EOF
+chmod +x "$appdir/AppRun"
+
+mksquashfs "$appdir" "$cache/image.squashfs" -root-owned -noappend -quiet \
+    -comp zstd -Xcompression-level 19
+cat "$runtime" "$cache/image.squashfs" > "$output"
+chmod +x "$output"

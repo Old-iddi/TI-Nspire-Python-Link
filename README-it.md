@@ -8,6 +8,44 @@ Un ulteriore vantaggio dello sviluppo dell'applicazione in **Python** è la poss
 
 ---
 
+## Modi per usare l'applicazione
+
+Puoi usare TI-Nspire Python Link in tre modi. Le app già pronte (1 e 2) non richiedono Python né altro da installare: Python, le librerie e ffmpeg (per registrare) sono già dentro. Scaricale dalla [pagina delle Release](https://github.com/depaolaluigi123/TI-Nspire-Python-Link/releases).
+
+### 1. Linux: AppImage o archivio
+
+- **AppImage** (`TI-Nspire-Python-Link-linux-x86_64.AppImage`): un unico file. Rendilo eseguibile e avvialo:
+  ```bash
+  chmod +x TI-Nspire-Python-Link-linux-x86_64.AppImage
+  ./TI-Nspire-Python-Link-linux-x86_64.AppImage
+  ```
+  Richiede FUSE, che le distribuzioni desktop di solito hanno (pacchetto `fuse3`, oppure `libfuse2` sui sistemi più vecchi). Senza FUSE avvialo con `APPIMAGE_EXTRACT_AND_RUN=1 ./TI-Nspire-Python-Link-linux-x86_64.AppImage`.
+- **Archivio** (`TI-Nspire-Python-Link-linux-x86_64.tar.gz`): una cartella con la stessa applicazione. Estraila e avvia il programma al suo interno:
+  ```bash
+  tar xzf TI-Nspire-Python-Link-linux-x86_64.tar.gz
+  ./TI-Nspire-Python-Link/TI-Nspire-Python-Link
+  ```
+  Tieni la cartella intera: il programma ha bisogno della cartella `_internal` accanto a sé. La cartella contiene anche il file della regola udev (vedi [Permessi USB su Linux](#permessi-usb-su-linux)).
+
+Requisiti: un Linux desktop a 64 bit (x86_64) con glibc 2.30 o successiva (per esempio Ubuntu 20.04 o Debian 11 e versioni più recenti). L'unica cosa da configurare è la **regola udev** che permette all'utente di raggiungere la calcolatrice senza root: si fa una volta sola, come descritto in [Permessi USB su Linux](#permessi-usb-su-linux).
+
+### 2. macOS: app
+
+Scarica il file `.zip`, decomprimilo e sposta **TI-Nspire Python Link.app** in Applicazioni. Funziona sui Mac Intel (macOS 10.14 o successivo) e su Apple Silicon (macOS 11 o successivo) e include tutto, anche ffmpeg. Non serve configurare nessun permesso USB.
+
+L'app non è firmata con un certificato Apple Developer (ha solo una firma locale e non è notarizzata), quindi la prima volta macOS la blocca. Per aprirla comunque, fai una di queste cose:
+- clicca sull'app tenendo premuto Ctrl, scegli **Apri** e conferma;
+- su macOS 15 o successivo: prova ad aprirla, poi vai in **Impostazioni di Sistema → Privacy e sicurezza** e scegli **Apri comunque**;
+- oppure esegui nel Terminale `xattr -dr com.apple.quarantine "/Applications/TI-Nspire Python Link.app"`.
+
+Se registri con il microfono, la prima volta macOS chiede il permesso.
+
+### 3. Qualsiasi sistema con Python (Windows, macOS, Linux)
+
+Avvia il programma dal codice sorgente con Python, seguendo la guida qui sotto (**Requisiti**, **Installazione**, **Avvio dell'applicazione**). È anche il modo per usarlo su **Windows**, per cui non esiste ancora un'app già pronta.
+
+---
+
 ## Funzionalità
 
 ### Gestione file
@@ -72,6 +110,8 @@ Tutti i modelli utilizzano il vendor ID Texas Instruments `0x0451`.
 ---
 
 ## Requisiti
+
+> Questa sezione e le successive fino a **Avvio dell'applicazione** descrivono il modo 3 (esecuzione dal sorgente con Python). Le app già pronte per Linux e macOS non ne hanno bisogno.
 
 - **Python** 3.7 o versione successiva
 - **libusb** (libreria di sistema per l'accesso USB)
@@ -143,7 +183,7 @@ Le librerie in `offline/libraries/` non sono nel repository Git (viene tracciata
 
 ## Permessi USB su Linux
 
-Su Linux sono necessarie regole udev per accedere alla calcolatrice senza privilegi di root. Il nome del file **deve** iniziare con un numero minore di `70` (ad es. `69-ti-nspire-python-link.rules`) in modo che venga eseguito prima di `70-uaccess.rules` di systemd, che concede l'accesso USB all'utente connesso per i dispositivi contrassegnati come PDA.
+Su Linux sono necessarie regole udev per accedere alla calcolatrice senza privilegi di root. Vale per ogni modo di usare l'applicazione (l'archivio per Linux contiene già il file delle regole, `69-ti-nspire-python-link.rules`: copialo in `/etc/udev/rules.d/` e segui i punti 3 e 4 qui sotto). Il nome del file **deve** iniziare con un numero minore di `70` (ad es. `69-ti-nspire-python-link.rules`) in modo che venga eseguito prima di `70-uaccess.rules` di systemd, che concede l'accesso USB all'utente connesso per i dispositivi contrassegnati come PDA.
 
 1. **Crea il file delle regole udev:**
 ```bash
@@ -175,6 +215,42 @@ python main.py
 
 ---
 
+## Creare le app standalone
+
+Le app già pronte si creano con un solo script, che capisce da solo se è eseguito su macOS o su Linux (un'app per Mac si può creare solo su un Mac, una per Linux solo su Linux):
+
+```bash
+./script/build_and_run.sh --build-only   # solo creazione
+./script/build_and_run.sh                # creazione e poi avvio dell'applicazione
+```
+
+Tutto ciò che lo script scarica viene controllato con un hash SHA-256 scritto negli script, e i pacchetti Python vengono installati con `--require-hashes`: un file diverso da quello atteso viene rifiutato. I risultati finiscono in `dist/`; i file intermedi vanno in `build/` e vengono riutilizzati dalle build successive. Nessuna delle due cartelle è nel repository Git. L'accesso a internet serve solo alla prima build.
+
+### macOS
+
+Va creata su un Mac, da un clone del repository (il numero di versione viene preso dal commit di Git). Installa prima:
+1. gli **Xcode Command Line Tools**: `xcode-select --install`
+2. **Homebrew** ([brew.sh](https://brew.sh)) e poi `brew install tcl-tk@8`. Gli header di Tcl/Tk 8.6 servono per compilare il drag and drop per Apple Silicon; se sono installati altrove, imposta la variabile `TK86_INCLUDE` con la loro cartella.
+
+Tutto il resto lo scarica lo script: l'installer di Python 3.11 da python.org, i sorgenti di FFmpeg, libusb e tkdnd e i pacchetti Python. Li compila per Intel e Apple Silicon e li unisce in un'unica app. Ottieni:
+- `dist/TI-Nspire Python Link.app`: l'applicazione
+- `dist/TI-Nspire Python Link.zip`: la stessa app compressa, il file da caricare sulla pagina delle Release
+
+### Linux
+
+La build gira in un container **Docker** basato su Debian 11, così il risultato funziona anche su distribuzioni più vecchie (glibc 2.30 o successiva). È l'unica cosa da installare:
+```bash
+sudo apt-get install docker.io
+sudo usermod -aG docker $USER      # poi esci e rientra nella sessione
+```
+La prima build scarica l'immagine del container (circa 1 GB) e compila un FFmpeg ridotto con solo ciò che serve al registratore; le build successive lo riutilizzano (`build/linux/ffmpeg/`). In `dist/` ottieni:
+- `linux-appimage/TI-Nspire-Python-Link-linux-x86_64.AppImage`: la versione in un solo file
+- `linux-archive/TI-Nspire-Python-Link-linux-x86_64.tar.gz`: l'archivio, accanto alla stessa applicazione già estratta in una cartella (`linux-archive/TI-Nspire-Python-Link/`)
+
+Carica sulla pagina delle Release il `.tar.gz` e l'`.AppImage`. La build è fatta per l'architettura del computer che la esegue; è stata provata solo x86_64. Il confezionamento lo fa PyInstaller; l'AppImage è il runtime ufficiale AppImage (un download con hash fissato) seguito da un'immagine SquashFS dell'applicazione.
+
+---
+
 ## Struttura del progetto
 
 ```
@@ -182,6 +258,15 @@ ti-nspire-python-link/
 ├── main.py                       Punto di ingresso
 ├── launch-offline-libraries.sh   Setup venv offline e avvio
 ├── launch.sh                     Setup venv online e avvio
+├── assets/
+│   ├── icon.png                  Icona dell'applicazione, per tutti i sistemi
+│   └── make_icon.py              Script che disegna l'icona
+├── script/
+│   ├── build_and_run.sh          Crea l'app standalone (macOS o Linux)
+│   ├── macos/                    Build per macOS (app universale)
+│   ├── macos.spec                File PyInstaller alternativo per macOS, non usato da build_and_run.sh
+│   ├── linux/                    Build per Linux (Docker, FFmpeg, AppImage, regola udev)
+│   └── linux.spec                File PyInstaller della build per Linux
 ├── offline/
 │   ├── README-OFFLINE.md         Guida in inglese
 │   ├── README-OFFLINE-it.md      Come scaricare e mantenere le librerie locali
@@ -253,6 +338,8 @@ Verranno mostrati:
 | "Il formato JPG richiede la libreria Pillow" | `pip install -r requirements.txt`, oppure scegli PNG in ⚙ Opzioni |
 | Registrazione non disponibile | Installa `ffmpeg` |
 | Copia negli appunti non disponibile | `pip install -r requirements.txt`; su Wayland senza supporto X11 installa `wl-clipboard` |
+| L'AppImage per Linux non si avvia ("Cannot mount AppImage") | Installa FUSE (`fuse3`, oppure `libfuse2` sui sistemi più vecchi), oppure avviala con `APPIMAGE_EXTRACT_AND_RUN=1 ./TI-Nspire-Python-Link-linux-x86_64.AppImage` |
+| macOS dice che l'app non può essere aperta o è danneggiata | L'app non è firmata con un certificato sviluppatore: vedi i passaggi del primo avvio in [macOS: app](#2-macos-app) |
 
 
 ---

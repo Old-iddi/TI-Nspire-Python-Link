@@ -70,13 +70,17 @@ def _copy_with_copykitten(screen: Screen):
     package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ)
     env['PYTHONPATH'] = package_root + os.pathsep + env.get('PYTHONPATH', '')
+    if getattr(sys, 'frozen', False):
+        # Standalone build: main.py starts the helper when given this flag
+        helper = [sys.executable, '--clipboard-helper']
+    else:
+        helper = [sys.executable, '-m', 'link.clipboard']
     # Errors go to a file, not a pipe: the background process inherits the
     # helper's output, and reading a pipe would wait until it exits.
     with tempfile.TemporaryFile() as errors:
         try:
             result = subprocess.run(
-                [sys.executable, '-m', 'link.clipboard', str(screen.width),
-                 str(screen.height)],
+                helper + [str(screen.width), str(screen.height)],
                 input=_rgba(screen), stdout=subprocess.DEVNULL, stderr=errors,
                 timeout=15, env=env)
         except (OSError, subprocess.SubprocessError) as e:
