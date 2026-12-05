@@ -1,6 +1,6 @@
 #!/bin/bash
 # Pack the built application folder into a single AppImage file.
-# Usage: appimage.sh <application folder> <output file>
+# Usage: appimage.sh <application folder> <output file> [cache folder]
 # Runs in the build container. An AppImage is the type 2 runtime followed by a
 # SquashFS image of the application: the runtime is a pinned download and the
 # image is made here, so no other tool is needed.
@@ -15,7 +15,7 @@ case "$(uname -m)" in
     *) echo "No AppImage runtime for $(uname -m)." >&2; exit 1 ;;
 esac
 
-cache=/src/build/linux/appimage
+cache="${3:-/src/build/linux}/appimage"
 mkdir -p "$cache"
 runtime="$cache/runtime-$arch-$version"
 if [[ ! -f "$runtime" ]]; then
@@ -48,7 +48,16 @@ exec "$here/usr/lib/TI-Nspire-Python-Link/TI-Nspire-Python-Link" "$@"
 EOF
 chmod +x "$appdir/AppRun"
 
-mksquashfs "$appdir" "$cache/image.squashfs" -root-owned -noappend -quiet \
-    -comp zstd -Xcompression-level 19
+# squashfs-tools 4.3 (Debian 10, CentOS 7) has neither -quiet nor zstd support,
+# and the AppImage runtime reads only zlib and zstd, so fall back to gzip.
+help="$(mksquashfs -help 2>&1 || true)"
+options=(-root-owned -noappend)
+[[ "$help" == *-quiet* ]] && options+=(-quiet)
+if [[ "$help" == *zstd* ]]; then
+    options+=(-comp zstd -Xcompression-level 19)
+else
+    options+=(-comp gzip)
+fi
+mksquashfs "$appdir" "$cache/image.squashfs" "${options[@]}"
 cat "$runtime" "$cache/image.squashfs" > "$output"
 chmod +x "$output"

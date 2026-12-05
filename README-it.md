@@ -14,7 +14,9 @@ Puoi usare TI-Nspire Python Link in tre modi. Le app già pronte (1 e 2) non ric
 
 ### 1. Linux: AppImage o archivio
 
-- **AppImage** (`TI-Nspire-Python-Link-linux-x86_64.AppImage`): un unico file. Rendilo eseguibile e avvialo:
+Vengono pubblicate tre build: quella **standard** (`TI-Nspire-Python-Link-linux-x86_64.tar.gz` / `.AppImage`) richiede glibc 2.30 o successiva; quella **old_distros** (`...-old_distros.tar.gz` / `.AppImage`) funziona sulle distribuzioni più vecchie con glibc 2.28 o successiva; quella **manylinux2014** (`...-manylinux2014.tar.gz` / `.AppImage`) arriva fino a glibc 2.17; le release più vecchie supportate sono CentOS/RHEL 7, Debian 8 e Ubuntu 13.04, e qualsiasi distribuzione con glibc 2.17 o successiva funziona. Usa la standard, a meno che il programma non si avvii: in quel caso prova la old_distros e infine la manylinux2014.
+
+- **AppImage** (`TI-Nspire-Python-Link-linux-x86_64.AppImage`, oppure `...-old_distros.AppImage`, oppure `...-manylinux2014.AppImage`): un unico file. Rendilo eseguibile e avvialo:
   ```bash
   chmod +x TI-Nspire-Python-Link-linux-x86_64.AppImage
   ./TI-Nspire-Python-Link-linux-x86_64.AppImage
@@ -27,7 +29,7 @@ Puoi usare TI-Nspire Python Link in tre modi. Le app già pronte (1 e 2) non ric
   ```
   Tieni la cartella intera: il programma ha bisogno della cartella `_internal` accanto a sé. La cartella contiene anche il file della regola udev (vedi [Permessi USB su Linux](#permessi-usb-su-linux)).
 
-Requisiti: un Linux desktop a 64 bit (x86_64) con glibc 2.30 o successiva (per esempio Ubuntu 20.04 o Debian 11 e versioni più recenti). L'unica cosa da configurare è la **regola udev** che permette all'utente di raggiungere la calcolatrice senza root: si fa una volta sola, come descritto in [Permessi USB su Linux](#permessi-usb-su-linux).
+Requisiti: un Linux desktop a 64 bit (x86_64), con glibc 2.30 o successiva per la build standard (per esempio Ubuntu 20.04 o Debian 11 e versioni più recenti), glibc 2.28 o successiva per la build old_distros (per esempio Debian 10 o RHEL/Rocky 8) oppure glibc 2.17 o successiva per la build manylinux2014 (le più vecchie: CentOS/RHEL 7, Debian 8, Ubuntu 13.04). L'unica cosa da configurare è la **regola udev** che permette all'utente di raggiungere la calcolatrice senza root: si fa una volta sola, come descritto in [Permessi USB su Linux](#permessi-usb-su-linux).
 
 ### 2. macOS: app
 
@@ -219,11 +221,10 @@ python main.py
 
 ## Creare le app standalone
 
-Le app già pronte si creano con un solo script, che capisce da solo se è eseguito su macOS o su Linux (un'app per Mac si può creare solo su un Mac, una per Linux solo su Linux):
+Le app già pronte si creano con un solo script, che capisce da solo se è eseguito su macOS o su Linux (un'app per Mac si può creare solo su un Mac, una per Linux solo su Linux). Lo script crea solo le app, non le avvia:
 
 ```bash
-./script/build_and_run.sh --build-only   # solo creazione
-./script/build_and_run.sh                # creazione e poi avvio dell'applicazione
+./script/build.sh
 ```
 
 Tutto ciò che lo script scarica viene controllato con un hash SHA-256 scritto negli script, e i pacchetti Python vengono installati con `--require-hashes`: un file diverso da quello atteso viene rifiutato. I risultati finiscono in `dist/`; i file intermedi vanno in `build/` e vengono riutilizzati dalle build successive. Nessuna delle due cartelle è nel repository Git. L'accesso a internet serve solo alla prima build.
@@ -240,16 +241,29 @@ Tutto il resto lo scarica lo script: l'installer di Python 3.11 da python.org, i
 
 ### Linux
 
-La build gira in un container **Docker** basato su Debian 11, così il risultato funziona anche su distribuzioni più vecchie (glibc 2.30 o successiva). È l'unica cosa da installare:
+La build gira in container **Docker**. Vengono prodotte tre varianti:
+- `standard`: basata su Debian 11, per glibc 2.30 o successiva.
+- `old_distros`: basata su Debian 10, per glibc 2.28 o successiva. Serve per le distribuzioni più vecchie su cui la standard non parte, come Debian 10 e RHEL/Rocky/AlmaLinux 8; non arriva fino a Debian 9, Ubuntu 18.04 o CentOS 7 (la loro glibc è precedente alla 2.28).
+- `manylinux2014`: basata su CentOS 7, per glibc 2.17 o successiva. È la build di massima compatibilità: le release più vecchie supportate sono CentOS/RHEL 7, Debian 8 e Ubuntu 13.04, e qualsiasi distribuzione con glibc 2.17 o successiva funziona. È la build più costosa: il container non ha un Python condiviso, quindi la build compila CPython 3.11 dai sorgenti.
+
+Docker è l'unica cosa da installare:
 ```bash
 sudo apt-get install docker.io
 sudo usermod -aG docker $USER      # poi esci e rientra nella sessione
 ```
-La prima build scarica l'immagine del container (circa 1 GB) e compila un FFmpeg ridotto con solo ciò che serve al registratore; le build successive lo riutilizzano (`build/linux/ffmpeg/`). In `dist/` ottieni:
-- `linux-appimage/TI-Nspire-Python-Link-linux-x86_64.AppImage`: la versione in un solo file
-- `linux-archive/TI-Nspire-Python-Link-linux-x86_64.tar.gz`: l'archivio, accanto alla stessa applicazione già estratta in una cartella (`linux-archive/TI-Nspire-Python-Link/`)
+La prima build scarica le immagini dei container (circa 1 GB ciascuna) e compila un FFmpeg ridotto con solo ciò che serve al registratore; le build successive lo riutilizzano (`build/linux-standard/ffmpeg/`, `build/linux-old_distros/ffmpeg/` e `build/linux-manylinux2014/ffmpeg/`). La build manylinux2014 compila una volta anche un CPython condiviso, conservato in `build/linux-manylinux2014/python/`. In `dist/` ottieni una cartella per variante, contenente solo l'archivio e l'AppImage (l'applicazione già estratta resta in `build/`):
+- `linux-standard/TI-Nspire-Python-Link-linux-x86_64.tar.gz`
+- `linux-standard/TI-Nspire-Python-Link-linux-x86_64.AppImage`
+- `linux-old_distros/TI-Nspire-Python-Link-linux-x86_64-old_distros.tar.gz`
+- `linux-old_distros/TI-Nspire-Python-Link-linux-x86_64-old_distros.AppImage`
+- `linux-manylinux2014/TI-Nspire-Python-Link-linux-x86_64-manylinux2014.tar.gz`
+- `linux-manylinux2014/TI-Nspire-Python-Link-linux-x86_64-manylinux2014.AppImage`
 
-Carica sulla pagina delle Release il `.tar.gz` e l'`.AppImage`. La build è fatta per l'architettura del computer che la esegue; è stata provata solo x86_64. Il confezionamento lo fa PyInstaller; l'AppImage è il runtime ufficiale AppImage (un download con hash fissato) seguito da un'immagine SquashFS dell'applicazione.
+**In cosa consiste `old_distros`.** È la stessa applicazione, ma PyInstaller gira dentro Debian 10 invece che Debian 11. Poiché PyInstaller include nel bundle le librerie non di sistema trovate sul sistema di build, il pacchetto richiede glibc 2.28 invece di 2.30 e si porta dietro librerie più vecchie: PulseAudio 12.2, systemd 241, Tcl/Tk 8.6.9 e un FFmpeg compilato contro Debian 10. È proprio questo che gli permette di partire sulle distribuzioni più vecchie. Funziona anche su quelle moderne (la glibc è retrocompatibile), ma lì è preferibile la standard, che contiene librerie più recenti e meno vulnerabilità note. La base Debian 10 è a fine vita e non riceve aggiornamenti di sicurezza: considera quindi `old_distros` una build di compatibilità, non quella predefinita. Lo script dell'AppImage si adatta al `mksquashfs` più vecchio (zstd se disponibile, altrimenti gzip, che anche il runtime AppImage sa leggere; niente `-quiet` se non supportato). FUSE e la regola udev funzionano allo stesso modo.
+
+**In cosa consiste `manylinux2014`.** Gira nell'immagine ufficiale PyPA `manylinux2014` (CentOS 7), quindi tutto ciò che include è compilato contro glibc 2.17: Tcl/Tk 8.6, OpenSSL 3.5, PulseAudio 10, systemd 219 e un FFmpeg compilato su CentOS 7. È questo che le permette di partire sulle release più vecchie con glibc 2.17 (CentOS/RHEL 7, Debian 8, Ubuntu 13.04) e su tutte quelle più recenti. Il prezzo è una build più pesante: l'immagine contiene un CPython statico, mentre PyInstaller richiede una `libpython` condivisa, perciò la build compila CPython 3.11.18 con `--enable-shared` dentro il container (in cache in `build/linux-manylinux2014/python/`). Essendo basata su una distribuzione a fine vita, porta con sé librerie più vecchie e più vulnerabilità note rispetto alle altre due build; usala solo quando standard e old_distros non partono.
+
+La build è fatta per l'architettura del computer che la esegue; è stata provata solo x86_64. Il confezionamento lo fa PyInstaller; l'AppImage è il runtime ufficiale AppImage (un download con hash fissato) seguito da un'immagine SquashFS dell'applicazione.
 
 ---
 
@@ -264,9 +278,9 @@ ti-nspire-python-link/
 │   ├── icon.png                  Icona dell'applicazione, per tutti i sistemi
 │   └── make_icon.py              Script che disegna l'icona
 ├── script/
-│   ├── build_and_run.sh          Crea l'app standalone (macOS o Linux)
+│   ├── build.sh                  Crea le app standalone (macOS o Linux)
 │   ├── macos/                    Build per macOS (app universale)
-│   ├── macos.spec                File PyInstaller alternativo per macOS, non usato da build_and_run.sh
+│   ├── macos.spec                File PyInstaller alternativo per macOS, non usato da build.sh
 │   ├── linux/                    Build per Linux (Docker, FFmpeg, AppImage, regola udev)
 │   └── linux.spec                File PyInstaller della build per Linux
 ├── offline/

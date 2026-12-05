@@ -1,19 +1,36 @@
 #!/bin/bash
 # Runs inside the build container started by build.sh; the project is at /src.
+# BUILD_PROFILE selects the variant: "standard" or "old_distros".
 set -euo pipefail
 name=TI-Nspire-Python-Link
+profile="${BUILD_PROFILE:-standard}"
+case "$profile" in
+    standard)    suffix="" ;;
+    old_distros) suffix="-old_distros" ;;
+    *) echo "Unknown BUILD_PROFILE: $profile." >&2; exit 2 ;;
+esac
 scripts=/src/script/linux
-work=/src/build/linux
-mkdir -p "$work" /src/dist
+work="/src/build/linux-$profile"
+out_dir="/src/dist/linux-$profile"
+mkdir -p "$work" "$out_dir"
 # The container runs as root: give the results back to the user.
 trap 'chown -R "$HOST_UID:$HOST_GID" /src/build /src/dist' EXIT
 
-# Debian 11 has reached its end of life: its packages now live in the archive.
+# Debian 11 (and Debian 10 for the old_distros build) has reached its end of life:
+# its packages now live in the archive.
 rm -f /etc/apt/sources.list.d/*
-cat > /etc/apt/sources.list <<'EOF'
+. /etc/os-release
+if [[ "${VERSION_CODENAME:-}" == buster ]]; then
+    cat > /etc/apt/sources.list <<'EOF'
+deb http://archive.debian.org/debian buster main
+deb http://archive.debian.org/debian-security buster/updates main
+EOF
+else
+    cat > /etc/apt/sources.list <<'EOF'
 deb http://archive.debian.org/debian bullseye main
 deb http://archive.debian.org/debian-security bullseye-security main
 EOF
+fi
 apt-get update -qq -o Acquire::Check-Valid-Until=false
 apt-get install -y -qq --no-install-recommends libusb-1.0-0 libxcursor1 \
     libpulse-dev libasound2-dev patchelf squashfs-tools >/dev/null
@@ -36,12 +53,11 @@ cp "$scripts/69-ti-nspire-python-link.rules" "$scripts/README.txt" "$app"
 cp "$work/ffmpeg/LICENSE" "$app/ffmpeg-LICENSE.txt"
 echo "${APP_VERSION:-unknown}" > "$app/VERSION"
 arch="$(uname -m)"
-archive_dir=/src/dist/linux-archive
-appimage_dir=/src/dist/linux-appimage
-rm -rf "$archive_dir" "$appimage_dir"
-mkdir -p "$archive_dir" "$appimage_dir"
-mv "$app" "$archive_dir/"
-tar -czf "$archive_dir/$name-linux-$arch.tar.gz" -C "$archive_dir" "$name"
-bash "$scripts/appimage.sh" "$archive_dir/$name" "$appimage_dir/$name-linux-$arch.AppImage"
-echo "dist/linux-archive/$name-linux-$arch.tar.gz"
-echo "dist/linux-appimage/$name-linux-$arch.AppImage"
+# Each variant gets its own folder, containing only the archive and the
+# AppImage: the unpacked application stays in build/.
+rm -rf "$out_dir"
+mkdir -p "$out_dir"
+tar -czf "$out_dir/$name-linux-$arch$suffix.tar.gz" -C "$work/dist" "$name"
+bash "$scripts/appimage.sh" "$app" "$out_dir/$name-linux-$arch$suffix.AppImage" "$work"
+echo "dist/linux-$profile/$name-linux-$arch$suffix.tar.gz"
+echo "dist/linux-$profile/$name-linux-$arch$suffix.AppImage"
