@@ -73,6 +73,20 @@ def _is_same_or_inside(path: str, folder: str) -> bool:
     return path == folder or path.startswith(folder.rstrip('/') + '/')
 
 
+def numbered_name(name: str, taken, is_dir: bool = False) -> str:
+    """Name for a duplicate of `name`: "<stem> (n)<ext>" with the smallest
+    n >= 1 not in `taken` (compared case-insensitively, like the calculator
+    file system does).  The extension starts at the last dot, unless the dot
+    is the first character; folders have no extension."""
+    dot = -1 if is_dir else name.rfind('.')
+    stem, ext = (name[:dot], name[dot:]) if dot > 0 else (name, '')
+    used = {t.lower() for t in taken}
+    n = 1
+    while f"{stem} ({n}){ext}".lower() in used:
+        n += 1
+    return f"{stem} ({n}){ext}"
+
+
 def check_local_name(name: str) -> str:
     """Reject item names that would escape the local destination folder."""
     if (not name or name in ('.', '..') or '/' in name or '\\' in name
@@ -862,6 +876,161 @@ class NspireDevice:
                     self._copy_file_data(src_path, dest_path)
                 except Exception as e:
                     raise NspireError(f"Failed to copy file {src_path} to {dest_path}: {e}")
+
+    def duplicate_in_place(self, path: str, is_dir: bool = False,
+                           progress_callback=None):
+        """Copy a file, or merge a folder into itself, in the same folder.
+
+        A file is copied next to itself as "<stem> (n)<ext>"; for a folder
+        every file is duplicated inside the folder it is in (subfolders keep
+        their name).  See copy_merge.
+        """
+        path = _normalize_path(path)
+        self.copy_merge(path, is_dir, path.rsplit('/', 1)[0] or '/',
+                        progress_callback)
+
+    def _snapshot(self, path: str, name: str, is_dir: bool):
+        """(path, name, is_dir, children) of a file or of a whole folder tree
+        (read completely before anything is written)."""
+        if not is_dir:
+            return (path, name, False, [])
+        children = [self._snapshot(i['path'], i['name'], i['is_dir'])
+                    for i in self.list_dir(path)]
+        return (path, name, True, children)
+
+    @staticmethod
+    def _count_files(node) -> int:
+        _, _, is_dir, children = node
+        return sum(NspireDevice._count_files(c) for c in children) if is_dir else 1
+
+    @staticmethod
+    def _find_protected(node) -> Optional[str]:
+        path, name, is_dir, children = node
+        if not is_dir:
+            return path if is_protected_file(name) else None
+        for child in children:
+            found = NspireDevice._find_protected(child)
+            if found:
+                return found
+        return None
+
+    def copy_merge(self, src: str, is_dir: bool, dest_dir: str,
+                   progress_callback=None, on_conflict: str = 'rename'):
+        """Copy a file or folder into dest_dir, merging with what is there.
+
+        The source tree is read first, so copies made meanwhile (e.g. when
+        dest_dir lies in the source) are never copied again.  A file whose
+        name is taken goes to the first free "<stem> (n)<ext>"; a folder
+        whose name is a folder is merged (recursively, subfolders keep their
+        names); a folder whose name is a file goes to a numbered folder name.
+
+        With on_conflict='replace' a file whose name is taken by a FILE
+        replaces it (safely: the copy is made under a temporary name, then
+        the old file is deleted and the copy renamed).  A file/folder name
+        clash is never resolved by deleting: it is numbered as above.
+
+        Args:
+            progress_callback: Optional callback(current_file, total_files, src_path)
+            on_conflict: 'rename' (number the copy) or 'replace'
+        """
+        if on_conflict not in ('rename', 'replace'):
+            raise ValueError(f"Invalid on_conflict: {on_conflict!r}")
+        src, dest_dir = _normalize_path(src), _normalize_path(dest_dir)
+        name = src.rsplit('/', 1)[1]
+        if is_protected_file(name) and not is_dir:
+            raise ProtectedFileError(src)
+        if is_dir and _is_same_or_inside(dest_dir, src):
+            raise NspireError(f"Cannot copy '{src}' into itself")
+        node = self._snapshot(src, name, is_dir)
+        protected = self._find_protected(node)
+        if protected:
+            raise ProtectedFileError(protected)
+        state = [0, self._count_files(node)]      # done, total
+        self._merge_children([node], dest_dir, state, progress_callback,
+                             on_conflict == 'replace')
+
+    def _merge_children(self, children, dest_folder: str, state, progress_callback,
+                        replace: bool = False):
+        taken = {i['name'].lower(): i for i in self.list_dir(dest_folder)}
+        for src_path, name, is_dir, sub in children:
+            existing = taken.get(name.lower())
+            if is_dir:
+                if existing is not None and existing['is_dir']:
+                    target = existing['path']
+                else:
+                    tname = name if existing is None else numbered_name(
+                        name, [i['name'] for i in taken.values()], is_dir=True)
+                    target = _join(dest_folder, tname)
+                    self.create_dir(target)
+                    taken[tname.lower()] = {'name': tname, 'path': target,
+                                            'is_dir': True}
+                self._merge_children(sub, target, state, progress_callback, replace)
+            else:
+                overwrite = (replace and existing is not None
+                             and not existing['is_dir']
+                             and existing['path'].lower() != src_path.lower())
+                tname = (existing['name'] if overwrite else name if existing is None
+                         else numbered_name(name, [i['name'] for i in taken.values()]))
+                target = _join(dest_folder, tname)
+                state[0] += 1
+                if progress_callback:
+                    progress_callback(state[0], state[1], src_path)
+                try:
+                    if overwrite:
+                        self._replace_file(src_path, target, taken)
+                    else:
+                        self._copy_file_data(src_path, target)
+                except Exception as e:
+                    raise NspireError(
+                        f"Failed to copy file {src_path} to {target}: {e}")
+                taken[tname.lower()] = {'name': tname, 'path': target,
+                                        'is_dir': False}
+
+    def _replace_file(self, src: str, target: str, taken) -> None:
+        """Overwrite file target with a copy of src without ever losing it:
+        copy to a free temporary name (keeping the extension, which the
+        calculator requires), delete the old file, rename the copy."""
+        folder, name = target.rsplit('/', 1)
+        folder = folder or '/'
+        used = {k for k in taken}
+        n = 0
+        while f"__cp{n}_{name}".lower() in used:
+            n += 1
+        tmp = _join(folder, f"__cp{n}_{name}")
+        self._copy_file_data(src, tmp)
+        self.delete_file(target)
+        self.move_file(tmp, target)
+
+    def count_copy_conflicts(self, items, dest_dir: str) -> Tuple[int, int]:
+        """What copy_merge would meet in dest_dir for these items (dicts with
+        path, name, is_dir): (files, folders).  files: files whose name is
+        taken (also inside merged folders; a file/folder name clash counts
+        here too); folders: existing folders that would be merged."""
+        dest_dir = _normalize_path(dest_dir)
+        try:
+            dest = self.list_dir(dest_dir)
+        except NotFoundError:
+            return 0, 0
+        return self._count_conflicts(
+            [(i['path'], i['name'], i['is_dir']) for i in items], dest)
+
+    def _count_conflicts(self, entries, dest_items) -> Tuple[int, int]:
+        taken = {i['name'].lower(): i for i in dest_items}
+        files = folders = 0
+        for path, name, is_dir in entries:
+            existing = taken.get(name.lower())
+            if existing is None:
+                continue
+            if is_dir and existing['is_dir']:
+                folders += 1
+                sub_files, sub_folders = self._count_conflicts(
+                    [(i['path'], i['name'], i['is_dir']) for i in self.list_dir(path)],
+                    self.list_dir(existing['path']))
+                files += sub_files
+                folders += sub_folders
+            else:
+                files += 1
+        return files, folders
 
     def move_directory(self, src: str, dest: str, progress_callback=None):
         """Move a directory on the calculator.

@@ -4,13 +4,14 @@ GUI for TI-Nspire Python Link using tkinter
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 import os
+import sys
 import threading
 import time
 from typing import Callable, Optional, List, Dict, Tuple
 
 from .usb_device import (PID_CX2, DeviceManager, DeviceInfo, NspireDevice, NoDeviceError,
                          ProtocolTimeoutError, WriteRejectedError, check_local_name,
-                         is_protected_file, OperationCancelled)
+                         is_protected_file, OperationCancelled, _is_same_or_inside)
 from .languages import i18n
 from . import clipboard
 from .live_view import LiveView
@@ -19,7 +20,7 @@ from . import keypads as nspire_keypads
 from .remote import KeySender
 from .recorder import FfmpegMissing, Recorder, RecorderError, ffmpeg_path, list_microphones
 from .screenshot import IMAGE_EXTENSIONS, Screen, has_jpeg_support
-from .settings import MIC_VOLUME_MAX_DB, MIC_VOLUME_MIN_DB, Settings
+from .settings import DUAL_ORIENTATIONS, MIC_VOLUME_MAX_DB, MIC_VOLUME_MIN_DB, Settings
 
 
 def _t(key: str, **kwargs) -> str:
@@ -70,6 +71,25 @@ def _grab_set(w) -> None:
         pass
 
 
+def _sync_button(btn, text: Optional[str] = None,
+                 enabled: Optional[bool] = None) -> None:
+    """Update a ttk button without disturbing its hover highlight.
+
+    Periodic code must not call config(state=...): setting the legacy -state
+    option resets the "active" (hover) flag of the button, so a button
+    refreshed every 100 ms would flash instead of staying highlighted. Here
+    the text is changed only when it differs and the disabled flag is
+    toggled only when it must change.
+    """
+    if text is not None and str(btn.cget('text')) != text:
+        btn.config(text=text)
+    if enabled is not None:
+        if enabled and btn.instate(['disabled']):
+            btn.state(['!disabled'])
+        elif not enabled and not btn.instate(['disabled']):
+            btn.state(['disabled'])
+
+
 def _is_connection_error(error: Exception) -> bool:
     """True for errors caused by a disconnected or unresponsive device."""
     return isinstance(error, (NoDeviceError, ProtocolTimeoutError))
@@ -86,6 +106,11 @@ def _calc_parent(path: str) -> str:
     return (path.rsplit('/', 1)[0] or '/') if '/' in path else '/'
 
 
+def _join_calc(folder: str, name: str) -> str:
+    """Calculator path of an item in a folder."""
+    return f"/{name}" if folder in ('/', '') else f"{folder.rstrip('/')}/{name}"
+
+
 def _is_valid_name(name: str) -> bool:
     """True if name can be used for a single calculator file or folder."""
     return bool(name) and name not in ('.', '..') and '/' not in name and '\\' not in name
@@ -99,205 +124,220 @@ except ImportError:
 
 
 # ---------------------------------------------------------------------------
-# CalcFolderPickerDialog  –  navigate the calculator's FS and pick a folder
+# FileClipboard  –  items marked with Copy / Move, waiting for Paste
 # ---------------------------------------------------------------------------
 
-class CalcFolderPickerDialog:
-    """Modal dialog to browse and select a folder on the calculator."""
+class FileClipboard:
+    """Calculator items marked for copying or moving.
 
-    def __init__(self, parent, device: NspireDevice,
-                 initial_path: str = "/", title: str = None):
-        if title is None:
-            title = _t('SELECT_FOLDER')
-        self.device = device
-        self.result: Optional[str] = None
-        self._current_path = initial_path
+    operation: 'copy', 'move' or None; source_dir: the calculator folder the
+    items come from; items: dicts with path, name and is_dir. Listeners are
+    called without arguments whenever the content changes.
+    """
 
-        self.dlg = tk.Toplevel(parent)
-        self.dlg.title(title)
-        self.dlg.geometry("500x440")
-        self.dlg.transient(parent)
-        self.dlg.update_idletasks()
-        _grab_set(self.dlg)
-        self.dlg.resizable(True, True)
-        self.dlg.protocol("WM_DELETE_WINDOW", self._cancel)
+    def __init__(self):
+        self.operation: Optional[str] = None
+        self.source_dir: str = '/'
+        self.items: List[Dict] = []
+        # What the last notification was about: 'set', 'clear' or 'discard'
+        self.last_change: Optional[str] = None
+        self._listeners: List[Callable[[], None]] = []
 
-        # Center
-        self.dlg.update_idletasks()
-        sw, sh = self.dlg.winfo_screenwidth(), self.dlg.winfo_screenheight()
-        self.dlg.geometry(f"500x440+{sw//2-250}+{sh//2-220}")
+    @property
+    def is_empty(self) -> bool:
+        return not self.items
 
-        # Navigation bar
-        nav = ttk.Frame(self.dlg)
-        nav.pack(fill=tk.X, padx=5, pady=5)
-        ttk.Label(nav, text=_t('PATH')).pack(side=tk.LEFT)
-        self._path_entry = ttk.Entry(nav)
-        self._path_entry.insert(0, initial_path)
-        self._path_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
-        self._path_entry.bind('<Return>', lambda e: self._navigate_to_entry())
-        self._back_btn = ttk.Button(nav, text=_t('BACK'), command=self._go_back)
-        self._back_btn.pack(side=tk.LEFT, padx=2)
+    def add_listener(self, listener: Callable[[], None]) -> None:
+        if listener not in self._listeners:
+            self._listeners.append(listener)
 
-        # Directory tree
-        frm = ttk.Frame(self.dlg)
-        frm.pack(fill=tk.BOTH, expand=True, padx=5)
-        self._tree = ttk.Treeview(frm, show='tree', selectmode='browse')
-        sb = ttk.Scrollbar(frm, orient=tk.VERTICAL, command=self._tree.yview)
-        self._tree.configure(yscrollcommand=sb.set)
-        self._tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        sb.pack(side=tk.RIGHT, fill=tk.Y)
-        self._tree.bind('<Double-Button-1>', self._on_dbl_click)
+    def remove_listener(self, listener: Callable[[], None]) -> None:
+        if listener in self._listeners:
+            self._listeners.remove(listener)
 
-        # Info label
-        self._sel_label = ttk.Label(
-            self.dlg,
-            text=_t('DESTINATION', path=initial_path),
-            font=('TkDefaultFont', 9, 'italic')
-        )
-        self._sel_label.pack(padx=5, pady=2, anchor=tk.W)
-
-        # Action buttons
-        btns = ttk.Frame(self.dlg)
-        btns.pack(fill=tk.X, padx=5, pady=5)
-        ttk.Button(btns, text=_t('SELECT_THIS_FOLDER'),
-                   command=self._ok).pack(side=tk.RIGHT, padx=2)
-        ttk.Button(btns, text=_t('CANCEL'),
-                   command=self._cancel).pack(side=tk.RIGHT, padx=2)
-
-        self._load()
-
-    # -- navigation ----------------------------------------------------------
-
-    def _go_back(self):
-        if self._current_path in ('/', ''):
-            return
-        parts = self._current_path.rstrip('/').split('/')
-        new = '/'.join(parts[:-1]) or '/'
-        self._navigate(new)
-
-    def _navigate_to_entry(self):
-        self._navigate(_normalize_calc_path(self._path_entry.get().strip()))
-
-    def _navigate(self, path: str):
-        self._current_path = path
-        self._path_entry.delete(0, tk.END)
-        self._path_entry.insert(0, path)
-        self._sel_label.config(text=_t('DESTINATION', path=path))
-        self._load()
-
-    def _load(self):
-        for item in self._tree.get_children():
-            self._tree.delete(item)
-        self._tree.insert('', tk.END, text=_t('LOADING'), tags=('_loading',))
-        path = self._current_path
-
-        def do():
+    def _notify(self) -> None:
+        for listener in list(self._listeners):
             try:
-                files = self.device.list_dir(path)
-                dirs = sorted(
-                    [f for f in files if f.get('is_dir', False)],
-                    key=lambda x: (x.get('name') or '').lower()
-                )
-                result = lambda: self._show(dirs, path)
-            except Exception as e:
-                result = lambda msg=str(e): self._show_err(msg, path)
-            try:
-                self.dlg.after(0, result)
-            except (tk.TclError, RuntimeError):
-                pass  # dialog already closed
+                listener()
+            except tk.TclError:
+                pass
 
-        threading.Thread(target=do, daemon=True).start()
+    def set(self, operation: str, source_dir: str, items: List[Dict]) -> None:
+        if operation not in ('copy', 'move'):
+            raise ValueError(f"Invalid clipboard operation: {operation!r}")
+        self.operation = operation if items else None
+        self.source_dir = source_dir
+        self.items = [dict(item) for item in items]
+        self.last_change = 'set'
+        self._notify()
 
-    def _show(self, dirs: list, path: str):
-        if path != self._current_path:
-            return  # the user navigated elsewhere meanwhile
-        for item in self._tree.get_children():
-            self._tree.delete(item)
-        if not dirs:
-            self._tree.insert('', tk.END, text=_t('NO_SUBFOLDERS'),
-                              tags=('_empty',))
+    def clear(self) -> None:
+        was_empty = self.is_empty and self.operation is None
+        self.operation = None
+        self.items = []
+        if not was_empty:
+            self.last_change = 'clear'
+            self._notify()
+
+    def discard_if(self, predicate: Callable[[Dict], bool]) -> None:
+        """Remove the items for which predicate(item) is true."""
+        kept = [item for item in self.items if not predicate(item)]
+        if len(kept) == len(self.items):
             return
-        for d in dirs:
-            name = d.get('name') or d.get('path', '').split('/')[-1]
-            p = d.get('path') or (
-                f"/{name}" if self._current_path in ('/', '')
-                else f"{self._current_path.rstrip('/')}/{name}"
-            )
-            self._tree.insert('', tk.END, text=f"[{name}]", tags=(p,))
+        self.items = kept
+        if not kept:
+            self.operation = None
+        self.last_change = 'discard'
+        self._notify()
 
-    def _show_err(self, msg: str, path: str):
-        if path != self._current_path:
+    def discard(self, paths: List[str]) -> None:
+        """Remove the items that are one of these calculator paths or lie
+        inside one of them (case-insensitive)."""
+        gone = [_normalize_calc_path(p) for p in paths]
+        self.discard_if(lambda item: any(
+            _is_same_or_inside(_normalize_calc_path(item['path']), g) for g in gone))
+
+    def retain_listed(self, folder: str, listed_paths) -> None:
+        """A listing of folder was read: forget the items of that folder that
+        are not in it any more."""
+        if _normalize_calc_path(folder).lower() != _normalize_calc_path(
+                self.source_dir).lower():
             return
-        for item in self._tree.get_children():
-            self._tree.delete(item)
-        self._tree.insert('', tk.END, text=_t('ERROR_PREFIX', msg=msg))
-
-    def _on_dbl_click(self, _event):
-        sel = self._tree.selection()
-        if not sel:
-            return
-        tags = self._tree.item(sel[0], 'tags')
-        if not tags or tags[0] in ('_loading', '_empty'):
-            return
-        self._navigate(tags[0])
-
-    # -- result --------------------------------------------------------------
-
-    def _ok(self):
-        self.result = self._current_path
-        self.dlg.grab_release()
-        self.dlg.destroy()
-
-    def _cancel(self):
-        self.result = None
-        self.dlg.grab_release()
-        self.dlg.destroy()
-
-    def show(self) -> Optional[str]:
-        self.dlg.wait_window()
-        return self.result
-
-
-class CalcFolderDialogProvider:
-    """Thin wrapper around CalcFolderPickerDialog – replaceable in tests."""
-
-    def show(self, parent, device: NspireDevice,
-             initial_path: str = "/",
-             title: str = None) -> Optional[str]:
-        if title is None:
-            title = _t('SELECT_FOLDER')
-        dlg = CalcFolderPickerDialog(parent, device, initial_path, title)
-        return dlg.show()
-
-
-calc_folder_dialog = CalcFolderDialogProvider()
+        present = {_normalize_calc_path(p).lower() for p in listed_paths}
+        self.discard_if(
+            lambda item: _normalize_calc_path(item['path']).lower() not in present)
 
 
 # ---------------------------------------------------------------------------
 # FileBrowser
 # ---------------------------------------------------------------------------
 
+SORT_COLUMNS = ('name', 'size', 'date')
+
+
+def _file_name(fi: Dict) -> str:
+    """The real name of a listing entry (not the "[name]" shown for folders)."""
+    return fi.get('name') or fi.get('path', '').rstrip('/').split('/')[-1]
+
+
+def sort_file_infos(files: List[Dict], column: str = 'name',
+                    reverse: bool = False) -> List[Dict]:
+    """Order a folder listing for display.
+
+    Folders always come first, in both directions; folders are sorted among
+    themselves and files among themselves, and reverse only inverts the
+    order inside each group. column is 'name' (case-insensitive), 'size' or
+    'date'. A folder whose size is not known yet (no '_dir_size' key) counts
+    as -1. Ties are broken by name (always a-z).
+    """
+    def key(fi):
+        name = _file_name(fi)
+        if column == 'size':
+            primary = fi.get('_dir_size', -1) if fi.get('is_dir', False) \
+                else fi.get('size', 0)
+        elif column == 'date':
+            primary = fi.get('date', 0)
+        else:
+            primary = 0
+        return primary, name.casefold(), name
+
+    def ordered(group):
+        if column == 'name':
+            return sorted(group, key=key, reverse=reverse)
+        return sorted(group, key=lambda fi: (-key(fi)[0] if reverse else key(fi)[0],
+                                             key(fi)[1], key(fi)[2]))
+
+    folders = [fi for fi in files if fi.get('is_dir', False)]
+    plain = [fi for fi in files if not fi.get('is_dir', False)]
+    return ordered(folders) + ordered(plain)
+
+
+class FlowFrame(ttk.Frame):
+    """Frame that lays its widgets out left to right and wraps them onto new
+    rows when the available width is too small (so no button is clipped)."""
+
+    def __init__(self, parent, padx: int = 2, pady: int = 1):
+        super().__init__(parent, width=1, height=1)
+        self.grid_propagate(False)
+        self._items: List[tk.Widget] = []
+        self._pad = (padx, pady)
+        self._signature = None
+        self.bind('<Configure>', lambda e: self.relayout(), add='+')
+
+    def add(self, widget: tk.Widget) -> tk.Widget:
+        self._items.append(widget)
+        self._signature = None
+        self.after_idle(self.relayout)
+        return widget
+
+    def relayout(self):
+        try:
+            if not self.winfo_exists():
+                return
+            width = self.winfo_width()
+            if width <= 1:      # not displayed yet
+                width = sum(w.winfo_reqwidth() + 2 * self._pad[0] for w in self._items)
+            padx, pady = self._pad
+            rows: List[List[tk.Widget]] = [[]]
+            used = 0
+            for w in self._items:
+                need = w.winfo_reqwidth() + 2 * padx
+                if rows[-1] and used + need > width:
+                    rows.append([])
+                    used = 0
+                rows[-1].append(w)
+                used += need
+            signature = (tuple(tuple(id(w) for w in row) for row in rows),
+                         tuple(w.winfo_reqheight() for w in self._items))
+            if signature == self._signature:
+                return
+            self._signature = signature
+            height = 0
+            for r, row in enumerate(rows):
+                for c, w in enumerate(row):
+                    w.grid(row=r, column=c, padx=padx, pady=pady, sticky=tk.W)
+                height += max(w.winfo_reqheight() for w in row) + 2 * pady
+            self.configure(height=max(height, 1))
+        except tk.TclError:
+            pass
+
+
 class FileBrowser:
     """File browser widget for calculator files"""
 
     def __init__(self, parent, device_manager: DeviceManager,
                  device: NspireDevice,
-                 on_storage_change=None):
+                 on_storage_change=None, initial_path: str = "/",
+                 sort_column: str = 'name', sort_reverse: bool = False,
+                 three_button_rows: bool = False,
+                 clipboard: Optional['FileClipboard'] = None):
         self.parent = parent
+        # Shared with the other pane (MainWindow); private when used alone
+        self.clipboard = clipboard if clipboard is not None else FileClipboard()
         self.device_manager = device_manager
         self.device = device
         self.on_storage_change = on_storage_change
-        self.current_path = "/"
+        self.current_path = initial_path or "/"
+        # The other pane in dual mode (set by MainWindow), else None
+        self.peer: Optional['FileBrowser'] = None
+        self.sort_column = sort_column if sort_column in SORT_COLUMNS else 'name'
+        self.sort_reverse = bool(sort_reverse)
+        # id(file_info) -> tree row of the rows shown for the listing
+        self._iid_by_fid: Dict[int, str] = {}
         self.show_hidden = False
         self._destroyed = False
         # Incremented for every new listing: results of older listings (and
         # their folder-size calculations) are discarded.
         self._list_gen = 0
+        # Paths to select when the next listing is shown
+        self._pending_select: Optional[set] = None
 
         # Internal DnD state
         self._dnd_source_iid: Optional[str] = None
         self._dnd_start_xy: Optional[Tuple[int, int]] = None
         self._dnd_in_progress = False
+        self._dnd_selection: List[str] = []
+
 
         # Create frame
         self.frame = ttk.Frame(parent)
@@ -321,7 +361,7 @@ class FileBrowser:
                                    command=self._go_back)
         self.back_btn.pack(side=tk.RIGHT, padx=2)
 
-        self.path_entry = ttk.Entry(self.path_frame, width=20)
+        self.path_entry = ttk.Entry(self.path_frame, width=8)
         self.path_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
         self.path_entry.insert(0, self.current_path)
         self.path_entry.bind('<Return>', self._on_path_change)
@@ -334,21 +374,27 @@ class FileBrowser:
             list_frame,
             columns=('size', 'date'),
             show='tree headings',
-            selectmode='extended'
+            selectmode='extended',
+            # Small requested height: the list takes the free space, and in
+            # the top/bottom split it shrinks instead of the buttons
+            height=3
         )
-        self.file_list.heading('#0', text=_t('NAME'))
-        self.file_list.heading('size', text=_t('SIZE'))
-        self.file_list.heading('date', text=_t('DATE'))
-        self.file_list.column('#0', width=330, anchor=tk.W)
-        self.file_list.column('size', width=100, anchor=tk.E)
-        self.file_list.column('date', width=130, anchor=tk.CENTER)
+        # The name column takes the free space; the others keep a fixed
+        # width, so two panes fit side by side
+        self.file_list.column('#0', width=110, minwidth=100, stretch=True, anchor=tk.W)
+        self.file_list.column('size', width=92, minwidth=80, stretch=False, anchor=tk.E)
+        self.file_list.column('date', width=116, minwidth=100, stretch=False,
+                              anchor=tk.CENTER)
         self.file_list['show'] = 'tree headings'
+        self._update_headings()
 
         scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL,
                                   command=self.file_list.yview)
         self.file_list.configure(yscrollcommand=scrollbar.set)
-        self.file_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        # The scrollbar is packed first: when the pane is narrow the list
+        # gives way, not the scrollbar
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.file_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         self.file_list.bind('<Double-Button-1>', self._on_file_double_click)
         self.file_list.bind('<<TreeviewSelect>>', self._on_file_select)
@@ -359,42 +405,69 @@ class FileBrowser:
         self.file_list.bind('<B1-Motion>', self._dnd_motion, add='+')
         self.file_list.bind('<ButtonRelease-1>', self._dnd_release, add='+')
 
+        # Keyboard shortcuts: only on the list, so the path entry keeps its
+        # own text copy/paste; they act on the pane that has the focus
+        mods = ['Control'] + (['Command'] if sys.platform == 'darwin' else [])
+        for mod in mods:
+            for key, handler in (('c', self.copy_selected), ('x', self.move_selected),
+                                 ('v', self.paste)):
+                for k in (key, key.upper()):
+                    self.file_list.bind(
+                        f'<{mod}-{k}>',
+                        lambda e, h=handler: (h(), 'break')[1])
+
+        for key in ('Delete', 'BackSpace', 'KP_Delete'):
+            self.file_list.bind(
+                f'<{key}>', lambda e: (self.delete_selected(), 'break')[1])
+
         # External DnD (drag from PC → calculator drop target only)
         self._setup_external_dnd()
 
         # ---- Action buttons -----------------------------------------------
-        btn_frame = ttk.Frame(self.frame)
-        btn_frame.pack(fill=tk.X, padx=5, pady=(0, 2))
+        # The buttons wrap onto more rows when the pane is narrow (dual mode)
+        # Packed at the bottom *before* the list: when the pane is short the
+        # list gives way, not the buttons.
+        # With three_button_rows (dual mode, left/right) the buttons are on
+        # three rows: upload/new folder, copy/move/paste, download/rename/delete.
+        # Paste is always right of Move.
+        op_frame2 = None
+        if three_button_rows:
+            op_frame2 = FlowFrame(self.frame)
+            op_frame2.pack(side=tk.BOTTOM, fill=tk.X, padx=5, pady=(0, 5),
+                           before=list_frame)
+        op_frame = FlowFrame(self.frame)
+        op_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=5,
+                      pady=(0, 2) if three_button_rows else (0, 5),
+                      before=list_frame)
+        btn_frame = FlowFrame(self.frame)
+        btn_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=5, pady=(0, 2),
+                       before=list_frame)
 
-        self.upload_file_btn = ttk.Button(btn_frame, text=_t('UPLOAD_FILE'),
-                   command=self.upload_file)
-        self.upload_file_btn.pack(side=tk.LEFT, padx=2)
-        self.upload_folder_btn = ttk.Button(btn_frame, text=_t('UPLOAD_FOLDER'),
-                   command=self.upload_folder)
-        self.upload_folder_btn.pack(side=tk.LEFT, padx=2)
-        self.new_folder_btn = ttk.Button(btn_frame, text=_t('NEW_FOLDER'),
-                   command=self.create_directory)
-        self.new_folder_btn.pack(side=tk.LEFT, padx=2)
+        self.upload_file_btn = btn_frame.add(ttk.Button(
+            btn_frame, text=_t('UPLOAD_FILE'), command=self.upload_file))
+        self.upload_folder_btn = btn_frame.add(ttk.Button(
+            btn_frame, text=_t('UPLOAD_FOLDER'), command=self.upload_folder))
+        self.new_folder_btn = btn_frame.add(ttk.Button(
+            btn_frame, text=_t('NEW_FOLDER'), command=self.create_directory))
 
         # ---- Secondary buttons (selection-based multi-op) ------------------
-        op_frame = ttk.Frame(self.frame)
-        op_frame.pack(fill=tk.X, padx=5, pady=(0, 5))
+        self.copy_btn = op_frame.add(ttk.Button(
+            op_frame, text=_t('COPY'), command=self.copy_selected))
+        self.move_btn = op_frame.add(ttk.Button(
+            op_frame, text=_t('MOVE'), command=self.move_selected))
+        self.paste_btn = op_frame.add(ttk.Button(
+            op_frame, text=_t('PASTE'), command=self.paste))
+        last_frame = op_frame2 or op_frame
+        self.download_btn = last_frame.add(ttk.Button(
+            last_frame, text=_t('DOWNLOAD'), command=self.download_selected))
+        self.rename_btn = last_frame.add(ttk.Button(
+            last_frame, text=_t('RENAME'), command=self.rename_selected))
+        self.delete_btn = last_frame.add(ttk.Button(
+            last_frame, text=_t('DELETE'), command=self.delete_selected))
 
-        self.copy_btn = ttk.Button(op_frame, text=_t('COPY'),
-                   command=self.copy_selected)
-        self.copy_btn.pack(side=tk.LEFT, padx=2)
-        self.move_btn = ttk.Button(op_frame, text=_t('MOVE'),
-                   command=self.move_selected)
-        self.move_btn.pack(side=tk.LEFT, padx=2)
-        self.download_btn = ttk.Button(op_frame, text=_t('DOWNLOAD'),
-                   command=self.download_selected)
-        self.download_btn.pack(side=tk.LEFT, padx=2)
-        self.rename_btn = ttk.Button(op_frame, text=_t('RENAME'),
-                   command=self.rename_selected)
-        self.rename_btn.pack(side=tk.LEFT, padx=2)
-        self.delete_btn = ttk.Button(op_frame, text=_t('DELETE'),
-                   command=self.delete_selected)
-        self.delete_btn.pack(side=tk.LEFT, padx=2)
+        # Paste follows the (shared) clipboard
+        self.clipboard.add_listener(self._update_paste_button)
+        self._update_paste_button()
 
         self.selected_files: List[Dict] = []
         self.files: List[Dict] = []
@@ -406,6 +479,7 @@ class FileBrowser:
         # for) a browser that was replaced, e.g. after a language change.
         if event.widget is self.frame:
             self._destroyed = True
+            self.clipboard.remove_listener(self._update_paste_button)
 
     def _set_path_entry(self, path: str):
         self.path_entry.delete(0, tk.END)
@@ -445,13 +519,26 @@ class FileBrowser:
     # Internal DnD (drag within treeview → move to another directory)
     # -----------------------------------------------------------------------
 
+    def _event_on_rows(self, event) -> bool:
+        """False for events on the column headings or the separators."""
+        try:
+            return self.file_list.identify_region(event.x, event.y) in ('tree', 'cell')
+        except (AttributeError, tk.TclError):
+            return True
+
     def _dnd_press(self, event):
+        self.file_list.focus_set()      # the shortcuts act on this pane
+        if not self._event_on_rows(event):
+            return
         iid = self.file_list.identify_row(event.y)
         txt = self.file_list.item(iid, 'text') if iid else ''
         if iid and txt not in (_t('LOADING'), _t('EMPTY')):
             self._dnd_source_iid = iid
             self._dnd_start_xy = (event.x, event.y)
             self._dnd_in_progress = False
+            # The selection as it was before this click (the class binding
+            # that runs next collapses it to the clicked row)
+            self._dnd_selection = list(self.file_list.selection())
 
     def _dnd_motion(self, event):
         if self._dnd_source_iid and self._dnd_start_xy:
@@ -478,22 +565,64 @@ class FileBrowser:
                 if fi and self.device and self.device.is_open:
                     self.parent.after(0, lambda: self._ctx_download(fi))
             else:
-                # Internal DnD – drop on a directory → move
-                target_iid = self.file_list.identify_row(event.y)
-                if target_iid and target_iid != self._dnd_source_iid:
-                    target_text = self.file_list.item(target_iid, 'text')
-                    if target_text.startswith('[') and target_text.endswith(']'):
-                        src_fi = self._get_file_info_by_iid(self._dnd_source_iid)
-                        tgt_fi = self._get_file_info_by_iid(target_iid)
-                        if src_fi and tgt_fi:
-                            tgt_path = self._get_item_path(tgt_fi)
-                            if tgt_path:
-                                self._do_internal_dnd_move(src_fi, tgt_path)
+                # Inside the window: drop on a folder row → move there; drop
+                # on the other pane's free area → move to its current folder
+                dest = self._drop_destination(event.x_root, event.y_root)
+                if dest is not None:
+                    self._drop_move(self._dnd_source_iid, dest,
+                                    self._dnd_selection)
 
         self.file_list.config(cursor='')
         self._dnd_source_iid = None
         self._dnd_start_xy = None
         self._dnd_in_progress = False
+        self._dnd_selection = []
+
+    def _drop_destination(self, x_root: int, y_root: int) -> Optional[str]:
+        """Folder a drop at the given screen position moves the items into.
+
+        None when the pointer is not over a row area of this pane or of its
+        peer (the headings, other widgets, nothing).
+        """
+        widget = self.file_list.winfo_containing(x_root, y_root)
+        for browser in (self, self.peer):
+            if browser is None or widget is not browser.file_list:
+                continue
+            tree = browser.file_list
+            x = x_root - tree.winfo_rootx()
+            y = y_root - tree.winfo_rooty()
+            if tree.identify_region(x, y) not in ('tree', 'cell', 'nothing'):
+                return None
+            iid = tree.identify_row(y)
+            if iid:
+                fi = browser._get_file_info_by_iid(iid)
+                if fi is not None and fi.get('is_dir', False):
+                    return browser._get_item_path(fi)
+            return browser.current_path
+        return None
+
+    def _drop_move(self, source_iid: str, dest_dir: str,
+                   selection: Optional[List[str]] = None):
+        """Move the dragged row, or the whole selection when the dragged row
+        is part of it, into dest_dir (with the progress window)."""
+        iids = list(selection) if selection and source_iid in selection else [source_iid]
+        dest_dir = _normalize_calc_path(dest_dir)
+        triples = []
+        for iid in iids:
+            fi = self._get_file_info_by_iid(iid)
+            if fi is None:
+                continue
+            path = self._get_item_path(fi)
+            if not path or _calc_parent(path) == dest_dir:
+                continue     # already there
+            if fi.get('is_dir', False) and (dest_dir == path
+                                            or dest_dir.startswith(path + '/')):
+                continue     # a folder can not go into itself
+            name = fi.get('name', path.split('/')[-1])
+            dest_path = (f"/{name}" if dest_dir == '/' else f"{dest_dir}/{name}")
+            triples.append((path, fi, dest_path))
+        if triples:
+            self._run_move_items(triples)
 
     def _do_internal_dnd_move(self, src_fi: Dict, dest_dir: str):
         """Move a file/folder into dest_dir (internal DnD)."""
@@ -514,6 +643,7 @@ class FileBrowser:
                     self.device.move_file(path, dest_path)
                 if not self._destroyed:
                     self.parent.after(0, lambda: (
+                        self.clipboard.discard([path]),
                         messagebox.showinfo(
                             _t('SUCCESS'), _t('MOVED_INTO', name=name, dest_dir=dest_dir)),
                         self._refresh_after_mutation()
@@ -535,6 +665,8 @@ class FileBrowser:
 
     def _show_context_menu(self, event):
         """Show right-click context menu."""
+        if not self._event_on_rows(event):
+            return
         item_id = self.file_list.identify_row(event.y)
         item_txt = self.file_list.item(item_id, 'text') if item_id else ''
         is_real_item = bool(
@@ -542,7 +674,9 @@ class FileBrowser:
         )
 
         if is_real_item:
-            self.file_list.selection_set(item_id)
+            # Right-clicking a selected row keeps the whole selection
+            if item_id not in self.file_list.selection():
+                self.file_list.selection_set(item_id)
             self.file_list.focus(item_id)
         else:
             self.file_list.selection_remove(self.file_list.selection())
@@ -553,11 +687,14 @@ class FileBrowser:
             fi = self._get_file_info_by_iid(item_id)
             if fi:
                 menu.add_command(
-                    label=_t('COPY'),
+                    label=_t('COPY'), accelerator=self._accel('C'),
                     command=lambda: self._ctx_copy(fi))
                 menu.add_command(
-                    label=_t('MOVE'),
+                    label=_t('MOVE'), accelerator=self._accel('X'),
                     command=lambda: self._ctx_cut(fi))
+                menu.add_command(
+                    label=_t('PASTE'), accelerator=self._accel('V'), command=self.paste,
+                    state='normal' if not self.clipboard.is_empty else 'disabled')
                 menu.add_separator()
                 menu.add_command(
                     label=_t('DOWNLOAD'),
@@ -568,12 +705,15 @@ class FileBrowser:
                     command=lambda: self._ctx_rename(fi))
                 menu.add_separator()
                 menu.add_command(
-                    label=_t('DELETE'),
+                    label=_t('DELETE'), accelerator=_t('ACCEL_DELETE'),
                     command=lambda: self._ctx_delete(fi))
         else:
             menu.add_command(
                 label=_t('NEW_FOLDER'),
                 command=self.create_directory)
+            menu.add_command(
+                label=_t('PASTE'), accelerator=self._accel('V'), command=self.paste,
+                state='normal' if not self.clipboard.is_empty else 'disabled')
 
         menu.add_separator()
         menu.add_command(
@@ -585,39 +725,28 @@ class FileBrowser:
         finally:
             menu.grab_release()
 
-    def _ctx_copy(self, fi: Dict):
-        """Context-menu Copy: pick destination and copy this item."""
+    @staticmethod
+    def _accel(key: str) -> str:
+        return ('Cmd+' if sys.platform == 'darwin' else 'Ctrl+') + key
+
+    def _ctx_items(self, fi: Dict) -> List[Dict]:
+        """Items a context-menu command applies to: the whole selection when
+        the clicked row is part of it, else just that row."""
         path = self._get_item_path(fi)
-        if not path or not self._check_copy_allowed([fi]):
-            return
-        name = fi.get('name', path.split('/')[-1])
-        dest = calc_folder_dialog.show(
-            self.parent, self.device,
-            initial_path=self.current_path,
-            title=_t('COPY_TO', name=name)
-        )
-        if not dest:
-            return
-        dest_path = (f"/{name}" if dest in ('/', '')
-                     else f"{dest.rstrip('/')}/{name}")
-        self._run_copy_items([(path, fi, dest_path)])
+        selected = self._get_selected_items()
+        if any(self._get_item_path(item) == path for item in selected):
+            return selected
+        return [fi]
+
+    def _ctx_copy(self, fi: Dict):
+        """Context-menu Copy: put the item(s) on the clipboard."""
+        items = self._ctx_items(fi)
+        if self._check_copy_allowed(items):
+            self._set_clipboard('copy', items)
 
     def _ctx_cut(self, fi: Dict):
-        """Context-menu Cut: pick destination and move this item."""
-        path = self._get_item_path(fi)
-        if not path:
-            return
-        name = fi.get('name', path.split('/')[-1])
-        dest = calc_folder_dialog.show(
-            self.parent, self.device,
-            initial_path=self.current_path,
-            title=_t('MOVE_TO', name=name)
-        )
-        if not dest:
-            return
-        dest_path = (f"/{name}" if dest in ('/', '')
-                     else f"{dest.rstrip('/')}/{name}")
-        self._run_move_items([(path, fi, dest_path)])
+        """Context-menu Move: put the item(s) on the clipboard for moving."""
+        self._set_clipboard('move', self._ctx_items(fi))
 
     def _ctx_download(self, fi: Dict):
         """Context-menu Download: download this file or folder."""
@@ -676,9 +805,8 @@ class FileBrowser:
         try:
             if not hasattr(self, 'back_btn') or not self.back_btn.winfo_exists():
                 return
-            state = (tk.DISABLED
-                     if self.current_path in ('/', '') else tk.NORMAL)
-            self.back_btn.config(state=state)
+            _sync_button(self.back_btn,
+                         enabled=self.current_path not in ('/', ''))
         except tk.TclError:
             self._destroyed = True
         except Exception:
@@ -740,6 +868,8 @@ class FileBrowser:
         self.refresh()
 
     def _on_file_double_click(self, event):
+        if event is not None and not self._event_on_rows(event):
+            return
         selection = self.file_list.selection()
         if not selection:
             return
@@ -774,14 +904,32 @@ class FileBrowser:
     # -----------------------------------------------------------------------
 
     def _refresh_after_mutation(self):
-        """Refresh file list and calculator info after a device-side change."""
+        """Refresh file list(s) and calculator info after a device-side change."""
         if self._destroyed:
             return
         self.refresh()
+        peer = self.peer
+        if peer is not None and not peer._destroyed:
+            # The other pane may show a folder that was deleted, renamed or
+            # moved: it silently goes up to the nearest existing folder
+            peer.refresh(fallback=True)
         if self.on_storage_change:
             self.on_storage_change()
 
-    def refresh(self):
+    def _list_dir_or_parent(self, path: str) -> Tuple[str, List[Dict]]:
+        """List path; when it does not exist any more, the nearest existing
+        parent folder. Connection errors are raised."""
+        while True:
+            try:
+                return path, self.device.list_dir(path)
+            except Exception as e:
+                if _is_connection_error(e) or path in ('/', ''):
+                    raise
+                path = _calc_parent(path)
+
+    def refresh(self, fallback: bool = False):
+        """Reload the current folder. With fallback, a folder that no longer
+        exists is replaced by its nearest existing parent (no error)."""
         if self._destroyed:
             return
         try:
@@ -807,20 +955,31 @@ class FileBrowser:
 
         def load_files():
             try:
-                files = self.device.list_dir(path)
+                if fallback:
+                    shown_path, files = self._list_dir_or_parent(path)
+                else:
+                    shown_path, files = path, self.device.list_dir(path)
                 if not self._destroyed:
-                    self.parent.after(0, lambda: self._show_listing(gen, files))
+                    self.parent.after(
+                        0, lambda: self._show_listing(gen, files, shown_path))
             except Exception as e:
                 if not self._destroyed:
                     self.parent.after(0, lambda err=e: self._show_listing_error(gen, err))
 
         threading.Thread(target=load_files, daemon=True).start()
 
-    def _show_listing(self, gen: int, files: List[Dict]):
+    def _show_listing(self, gen: int, files: List[Dict],
+                      path: Optional[str] = None):
         """Show a listing, unless a newer one was requested meanwhile."""
         if self._destroyed or gen != self._list_gen:
             return
+        if path is not None and path != self.current_path:
+            self.current_path = path     # the folder was replaced by a parent
+            self._set_path_entry(path)
         self.files = files
+        self.clipboard.retain_listed(
+            self.current_path, [fi.get('path') or self._get_item_path(fi)
+                                for fi in files])
         self._update_file_list()
         self._update_back_button()
 
@@ -841,13 +1000,15 @@ class FileBrowser:
                 return
             for item in self.file_list.get_children():
                 self.file_list.delete(item)
+            self._iid_by_fid = {}
 
             if not self.files:
                 self.file_list.insert('', tk.END, text=_t('EMPTY'), values=("",))
                 return
 
             dir_items = []
-            for file_info in self.files:
+            for file_info in sort_file_infos(self.files, self.sort_column,
+                                             self.sort_reverse):
                 try:
                     display_name = (file_info.get('name')
                                     or file_info.get('path', 'Unknown').split('/')[-1])
@@ -873,6 +1034,7 @@ class FileBrowser:
                         values=(size_str, _format_calc_date(file_info.get('date', 0))),
                         tags=(str(id(file_info)), item_path)
                     )
+                    self._iid_by_fid[id(file_info)] = item_id
 
                     if is_dir:
                         dir_items.append((item_id, item_path))
@@ -880,6 +1042,8 @@ class FileBrowser:
                 except Exception as e:
                     print(f"DEBUG: Error processing file_info {file_info}: {e}")
                     continue
+
+            self._apply_pending_select()
 
             # Auto-calculate directory sizes in background
             if dir_items:
@@ -907,6 +1071,51 @@ class FileBrowser:
             else:
                 text = _t('ERROR_PREFIX', msg=str(error))
             self.file_list.insert('', tk.END, text=text, values=("",))
+        except tk.TclError:
+            self._destroyed = True
+
+    # -----------------------------------------------------------------------
+    # Sorting
+    # -----------------------------------------------------------------------
+
+    _HEADING_KEYS = (('#0', 'name', 'NAME'), ('size', 'size', 'SIZE'),
+                     ('date', 'date', 'DATE'))
+
+    def _update_headings(self):
+        """Column headings; the sorted column shows an arrow."""
+        arrow = ' ▼' if self.sort_reverse else ' ▲'
+        for column, key, label in self._HEADING_KEYS:
+            self.file_list.heading(
+                column, text=_t(label) + (arrow if key == self.sort_column else ''),
+                command=lambda k=key: self._on_heading_click(k))
+
+    def _on_heading_click(self, key: str):
+        """Click on a heading: sort by it (ascending), or flip the direction
+        when it already is the sorted column."""
+        if key == self.sort_column:
+            self.sort_reverse = not self.sort_reverse
+        else:
+            self.sort_column, self.sort_reverse = key, False
+        self._update_headings()
+        self._resort_rows()
+
+    def _resort_rows(self):
+        """Reorder the rows already shown (no reload: the selection stays and
+        the folder sizes already known are not calculated again)."""
+        if self._destroyed:
+            return
+        try:
+            tree = self.file_list
+            if not tree.winfo_exists() or not self._iid_by_fid:
+                return
+            children = set(tree.get_children())
+            shown = [fi for fi in self.files
+                     if self._iid_by_fid.get(id(fi)) in children]
+            if len(shown) != len(children):
+                return      # placeholder rows (loading, error...): nothing to sort
+            for index, fi in enumerate(sort_file_infos(shown, self.sort_column,
+                                                       self.sort_reverse)):
+                tree.move(self._iid_by_fid[id(fi)], '', index)
         except tk.TclError:
             self._destroyed = True
 
@@ -996,10 +1205,9 @@ class FileBrowser:
             size = self._calculate_dir_size(path, gen)
             if self._destroyed or gen != self._list_gen:
                 return
-            size_str = self._format_size(size)
             try:
                 self.parent.after(
-                    0, lambda iid=item_id, s=size_str: self._update_item_size(iid, s))
+                    0, lambda iid=item_id, n=size: self._set_dir_size(iid, n, gen))
             except (tk.TclError, RuntimeError):
                 return
 
@@ -1094,6 +1302,21 @@ class FileBrowser:
                 print(f"Error calculating directory sizes: {e}")
 
         threading.Thread(target=calculate_dir_sizes, daemon=True).start()
+
+    def _set_dir_size(self, item_id: str, size: int, gen: Optional[int] = None):
+        """A folder's size arrived: show it, keep it for sorting, and move
+        the row if the list is sorted by size."""
+        if self._destroyed or (gen is not None and gen != self._list_gen):
+            return
+        try:
+            fi = self._get_file_info_by_iid(item_id)
+        except tk.TclError:
+            return
+        if fi is not None:
+            fi['_dir_size'] = size
+        self._update_item_size(item_id, self._format_size(size))
+        if self.sort_column == 'size':
+            self._resort_rows()
 
     def _update_item_size(self, item_id: str, size_str: str):
         if self._destroyed:
@@ -1698,6 +1921,7 @@ class FileBrowser:
         self.selected_files = saved_selection
 
         def delete():
+            deleted_paths: List[str] = []
             try:
                 deleted_count = 0
 
@@ -1735,9 +1959,11 @@ class FileBrowser:
                     else:
                         self.device.delete_file(path)
                     deleted_count += 1
+                    deleted_paths.append(path)
 
                 if not self._destroyed and progress_window.winfo_exists():
                     progress_window.after(0, lambda: (
+                        self.clipboard.discard(deleted_paths),
                         progress_window.destroy(),
                         messagebox.showinfo(
                             _t('SUCCESS'),
@@ -1750,6 +1976,7 @@ class FileBrowser:
                 if not self._destroyed and progress_window.winfo_exists():
                     # Some items may have been deleted before the error
                     progress_window.after(0, lambda msg=err: (
+                        self.clipboard.discard(deleted_paths),
                         progress_window.destroy(),
                         messagebox.showerror(
                             _t('ERROR'), _t('FAILED_DELETE_FILES', msg=msg)),
@@ -1794,6 +2021,27 @@ class FileBrowser:
     # Copy / Move (checkbox-selection based)
     # -----------------------------------------------------------------------
 
+    def _update_paste_button(self):
+        """Enable Paste only while the clipboard holds something."""
+        try:
+            if self.paste_btn.winfo_exists():
+                _sync_button(self.paste_btn, enabled=not self.clipboard.is_empty)
+        except tk.TclError:
+            pass
+
+    def _set_clipboard(self, operation: str, items: List[Dict]):
+        """Put items of this folder on the clipboard and say so in the
+        status bar."""
+        entries = []
+        for fi in items:
+            path = self._get_item_path(fi)
+            entries.append({
+                'path': path,
+                'name': fi.get('name') or path.split('/')[-1],
+                'is_dir': bool(fi.get('is_dir', False)),
+            })
+        self.clipboard.set(operation, self.current_path, entries)
+
     def copy_selected(self):
         selected = self._get_selected_items()
         if not selected:
@@ -1801,28 +2049,161 @@ class FileBrowser:
             return
         if not self._check_copy_allowed(selected):
             return
+        self._set_clipboard('copy', selected)
 
-        dest = calc_folder_dialog.show(
-            self.parent, self.device,
-            initial_path=self.current_path,
-            title=_t('COPY_N_TO', count=len(selected))
-        )
-        if not dest:
+    def _set_busy(self, busy: bool):
+        try:
+            self.file_list.configure(cursor='watch' if busy else '')
+        except tk.TclError:
+            pass
+
+    def _after_ui(self, fn):
+        """Run fn in the Tk thread (from a worker), unless the pane is gone."""
+        if not self._destroyed:
+            try:
+                self.parent.after(0, fn)
+            except (tk.TclError, RuntimeError):
+                pass
+
+    def paste(self):
+        """Copy or move the clipboard items into the current folder."""
+        clip = self.clipboard
+        if clip.is_empty or self._destroyed:
+            return
+        if not self.device or not self.device.is_open:
+            messagebox.showerror(_t('ERROR'), _t('DEVICE_NOT_CONNECTED_MSG'))
+            return
+        items = list(clip.items)
+        operation = clip.operation
+        source_dir = _normalize_calc_path(clip.source_dir)
+        dest_dir = _normalize_calc_path(self.current_path)
+        self._set_busy(True)
+
+        def verify():
+            error = None
+            existing = set()
+            try:
+                existing = {_normalize_calc_path(f['path']).lower()
+                            for f in self.device.list_dir(source_dir)}
+            except Exception as e:
+                if _is_connection_error(e):
+                    error = e
+                # else: the source folder is gone, so are the items
+            self._after_ui(lambda: self._paste_verified(
+                operation, items, dest_dir, existing, error))
+
+        threading.Thread(target=verify, daemon=True).start()
+
+    def _paste_verified(self, operation, items, dest_dir, existing, error):
+        self._set_busy(False)
+        if error is not None:
+            messagebox.showerror(_t('ERROR'), _t('FAILED_LIST_FOLDER', msg=str(error)))
+            return
+        clip = self.clipboard
+        missing = [item for item in items
+                   if _normalize_calc_path(item['path']).lower() not in existing]
+        if missing:
+            clip.discard([item['path'] for item in missing])
+            items = [item for item in items if item not in missing]
+            if not items:
+                messagebox.showinfo(_t('INFO'), _t('CLIPBOARD_ITEMS_GONE'))
+                return
+        source_dir = _normalize_calc_path(clip.source_dir)
+
+        # A folder cannot go into itself or one of its subfolders
+        for item in items:
+            if item['is_dir'] and _is_same_or_inside(dest_dir, item['path']):
+                messagebox.showerror(
+                    _t('ERROR'), _t('CANNOT_PASTE_INTO_ITSELF', name=item['name']))
+                return
+
+        if source_dir.lower() == dest_dir.lower():
+            if operation == 'move':
+                self._select_paths([item['path'] for item in items])
+                messagebox.showwarning(
+                    _t('WARNING'),
+                    _t('MOVE_SAME_FOLDER', count=len(items), folder=dest_dir))
+                return
+            if not messagebox.askyesno(
+                    _t('COPY'),
+                    _t('COPY_SAME_FOLDER', folder=dest_dir) + "\n\n" + _t('COPY_ANYWAY')):
+                return
+            self._copy_merge_items(items, dest_dir)
             return
 
-        dest = dest.strip().rstrip('/') or '/'
-        if not dest.startswith('/'):
-            dest = '/' + dest
+        if operation == 'move':
+            triples = [(item['path'], item, _join_calc(dest_dir, item['name']))
+                       for item in items]
+            clip.clear()      # cut: the source items will be gone
+            self._run_move_items(triples)
+            return
 
-        triples = []
-        for fi in selected:
-            path = self._get_item_path(fi)
-            name = fi.get('name', path.split('/')[-1])
-            dest_path = (f"/{name}" if dest in ('/', '')
-                         else f"{dest.rstrip('/')}/{name}")
-            triples.append((path, fi, dest_path))
+        # Copy: names already in the destination need an answer first
+        self._set_busy(True)
 
-        self._run_copy_items(triples, navigate_to=dest)
+        def count():
+            try:
+                files, _folders = self.device.count_copy_conflicts(items, dest_dir)
+            except Exception as e:
+                self._after_ui(lambda msg=str(e): (
+                    self._set_busy(False),
+                    messagebox.showerror(_t('ERROR'),
+                                         _t('FAILED_COPY_ITEMS', msg=msg))))
+                return
+            self._after_ui(lambda: self._paste_copy(items, dest_dir, files))
+
+        threading.Thread(target=count, daemon=True).start()
+
+    def _paste_copy(self, items, dest_dir, conflicts: int):
+        self._set_busy(False)
+        on_conflict = 'rename'
+        if conflicts:
+            answer = choice_dialog.ask(
+                self.parent, _t('COPY_CONFLICTS_TITLE'),
+                _t('COPY_CONFLICTS', folder=dest_dir, count=conflicts),
+                [('cancel', _t('CANCEL')), ('keep', _t('BTN_KEEP_BOTH')),
+                 ('replace', _t('BTN_REPLACE'))], wraplength=560)
+            if answer not in ('keep', 'replace'):
+                return
+            if answer == 'replace':
+                on_conflict = 'replace'
+        self._copy_merge_items(items, dest_dir, on_conflict)
+
+    def _copy_merge_items(self, items, dest_dir: str, on_conflict: str = 'rename'):
+        triples = [(item['path'], item, item['path']) for item in items]
+        self._run_copy_items(
+            triples,
+            action=lambda path, fi, _dest: self.device.copy_merge(
+                path, fi.get('is_dir', False), dest_dir, None, on_conflict))
+
+    def _select_paths(self, paths: List[str]):
+        """Select the rows of these paths and scroll to the first; when none
+        is shown (outdated listing) the folder is reloaded first."""
+        wanted = {_normalize_calc_path(p).lower() for p in paths}
+        if not self._select_rows(wanted):
+            self._pending_select = wanted
+            self.refresh()
+
+    def _select_rows(self, wanted: set) -> bool:
+        rows = []
+        try:
+            for iid in self.file_list.get_children():
+                tags = self.file_list.item(iid, 'tags')
+                if len(tags) > 1 and _normalize_calc_path(str(tags[1])).lower() in wanted:
+                    rows.append(iid)
+            if not rows:
+                return False
+            self.file_list.selection_set(rows)
+            self.file_list.focus(rows[0])
+            self.file_list.see(rows[0])
+        except tk.TclError:
+            return False
+        return True
+
+    def _apply_pending_select(self):
+        wanted, self._pending_select = self._pending_select, None
+        if wanted:
+            self._select_rows(wanted)
 
     def _check_copy_allowed(self, selected: List[Dict]) -> bool:
         """Refuse to copy calculator system files that must not be read."""
@@ -1835,7 +2216,9 @@ class FileBrowser:
         return True
 
     def _run_copy_items(self, triples: List[Tuple[str, Dict, str]],
-                        navigate_to: Optional[str] = None):
+                        action: Optional[Callable[[str, Dict, str], None]] = None):
+        """Copy (src, file_info, dest) triples with a progress window; action
+        replaces the default copy of one item (e.g. duplicate in place)."""
         progress_window = tk.Toplevel(self.parent)
         progress_window.title(_t('COPYING'))
         progress_window.geometry("400x150")
@@ -1877,20 +2260,14 @@ class FileBrowser:
                     if not self._destroyed and progress_window.winfo_exists():
                         progress_window.after(0, upd)
 
-                    if fi.get('is_dir', False):
+                    if action is not None:
+                        action(path, fi, dest_path)
+                    elif fi.get('is_dir', False):
                         self.device.copy_directory(
                             path, dest_path, lambda *a: None)
                     else:
                         self.device.copy_file(path, dest_path)
                     copied += 1
-
-                if navigate_to and navigate_to != self.current_path:
-                    self.current_path = navigate_to
-                    if not self._destroyed:
-                        self.parent.after(0, lambda: (
-                            self.path_entry.delete(0, tk.END),
-                            self.path_entry.insert(0, navigate_to)
-                        ))
 
                 if not self._destroyed and progress_window.winfo_exists():
                     progress_window.after(0, lambda: (
@@ -1919,31 +2296,9 @@ class FileBrowser:
         if not selected:
             messagebox.showwarning(_t('WARNING'), _t('NO_ITEMS_SELECTED_DOT'))
             return
+        self._set_clipboard('move', selected)
 
-        dest = calc_folder_dialog.show(
-            self.parent, self.device,
-            initial_path=self.current_path,
-            title=_t('MOVE_N_TO', count=len(selected))
-        )
-        if not dest:
-            return
-
-        dest = dest.strip().rstrip('/') or '/'
-        if not dest.startswith('/'):
-            dest = '/' + dest
-
-        triples = []
-        for fi in selected:
-            path = self._get_item_path(fi)
-            name = fi.get('name', path.split('/')[-1])
-            dest_path = (f"/{name}" if dest in ('/', '')
-                         else f"{dest.rstrip('/')}/{name}")
-            triples.append((path, fi, dest_path))
-
-        self._run_move_items(triples, navigate_to=dest)
-
-    def _run_move_items(self, triples: List[Tuple[str, Dict, str]],
-                        navigate_to: Optional[str] = None):
+    def _run_move_items(self, triples: List[Tuple[str, Dict, str]]):
         progress_window = tk.Toplevel(self.parent)
         progress_window.title(_t('MOVING'))
         progress_window.geometry("400x150")
@@ -1989,14 +2344,6 @@ class FileBrowser:
                     else:
                         self.device.move_file(path, dest_path)
                     moved += 1
-
-                if navigate_to and navigate_to != self.current_path:
-                    self.current_path = navigate_to
-                    if not self._destroyed:
-                        self.parent.after(0, lambda: (
-                            self.path_entry.delete(0, tk.END),
-                            self.path_entry.insert(0, navigate_to)
-                        ))
 
                 if not self._destroyed and progress_window.winfo_exists():
                     progress_window.after(0, lambda: (
@@ -2076,6 +2423,7 @@ class FileBrowser:
                     self.device.delete_file(path)
                 if not self._destroyed:
                     self.parent.after(0, lambda: (
+                        self.clipboard.discard([path]),
                         messagebox.showinfo(
                             _t('SUCCESS'), _t('ITEM_DELETED', name=name)),
                         self._refresh_after_mutation()
@@ -2115,6 +2463,7 @@ class FileBrowser:
                     self.device.move_file(path, new_path)
                 if not self._destroyed and progress_window.winfo_exists():
                     progress_window.after(0, lambda: (
+                        self.clipboard.discard([path]),
                         progress_window.destroy(),
                         messagebox.showinfo(
                             _t('SUCCESS'),
@@ -2413,14 +2762,14 @@ class ChoiceDialog:
     """Modal question with one button per choice (replaced in the tests)."""
 
     def ask(self, parent, title: str, message: str,
-            choices: List[Tuple[str, str]]) -> Optional[str]:
+            choices: List[Tuple[str, str]], wraplength: int = 420) -> Optional[str]:
         """Return the key of the chosen button, None if the window is closed."""
         result = {'key': None}
         dlg = tk.Toplevel(parent)
         dlg.title(title)
         dlg.transient(parent.winfo_toplevel())
         dlg.resizable(False, False)
-        ttk.Label(dlg, text=message, wraplength=420, justify=tk.LEFT).pack(
+        ttk.Label(dlg, text=message, wraplength=wraplength, justify=tk.LEFT).pack(
             padx=15, pady=(15, 10), anchor=tk.W)
         buttons = ttk.Frame(dlg)
         buttons.pack(padx=10, pady=(0, 12), anchor=tk.E)
@@ -2935,7 +3284,7 @@ class RemoteControlWindow:
         if controls is None:
             for button in (self.capture_btn, self.record_btn, self.save_btn,
                            self.options_btn):
-                button.config(state=tk.DISABLED)
+                button.state(['disabled'])
         ttk.Label(left, text=_t('REMOTE_HINT'), wraplength=320 * self.SCALE,
                   justify=tk.LEFT).pack(anchor=tk.W, pady=(6, 0))
         self.status = ttk.Label(left, text='', wraplength=320 * self.SCALE,
@@ -3125,14 +3474,15 @@ class RemoteControlWindow:
         if controls is None:
             return
         capturing = controls.capturing
-        self.capture_btn.config(
+        _sync_button(
+            self.capture_btn,
             text=_t('CAPTURING_SCREENSHOT') if capturing else _t('TAKE_SCREENSHOT'),
-            state=tk.DISABLED if capturing else tk.NORMAL)
-        self.save_btn.config(state=tk.NORMAL if session.last_screen is not None
-                             else tk.DISABLED)
-        self.record_btn.config(
+            enabled=not capturing)
+        _sync_button(self.save_btn, enabled=session.last_screen is not None)
+        _sync_button(
+            self.record_btn,
             text=_t('RECORD_STOP') if session.recording else _t('RECORD_START'),
-            state=tk.DISABLED if session.busy else tk.NORMAL)
+            enabled=not session.busy)
         if session.recording and session.recorder is not None:
             elapsed = int(session.recorder.elapsed)
             self.record_status.config(text=f"● REC {elapsed // 60:02d}:{elapsed % 60:02d}")
@@ -3207,7 +3557,8 @@ class ScreenshotPanel:
         row1.pack(padx=5, pady=(5, 2))
         self.capture_btn = ttk.Button(row1, text=_t('TAKE_SCREENSHOT'), command=self.capture)
         self.capture_btn.pack(side=tk.LEFT, padx=2)
-        self.save_btn = ttk.Button(row1, text=_t('SAVE'), command=self.save, state=tk.DISABLED)
+        self.save_btn = ttk.Button(row1, text=_t('SAVE'), command=self.save)
+        self.save_btn.state(['disabled'])
         self.save_btn.pack(side=tk.LEFT, padx=2)
         self.options_btn = ttk.Button(row1, text=_t('SCREEN_OPTIONS'), command=self.open_options)
         self.options_btn.pack(side=tk.LEFT, padx=2)
@@ -3265,13 +3616,14 @@ class ScreenshotPanel:
         session = self.session
         live = session.live_running
         recording = session.recording
-        self.live_btn.config(text=_t('LIVE_STOP') if live else _t('LIVE_START'),
-                             state=tk.DISABLED if session.busy else tk.NORMAL)
-        self.record_btn.config(text=_t('RECORD_STOP') if recording else _t('RECORD_START'),
-                               state=tk.DISABLED if session.busy else tk.NORMAL)
-        self.capture_btn.config(state=tk.DISABLED if self._capturing else tk.NORMAL)
-        self.save_btn.config(state=tk.NORMAL if session.last_screen is not None
-                             else tk.DISABLED)
+        _sync_button(self.live_btn,
+                     text=_t('LIVE_STOP') if live else _t('LIVE_START'),
+                     enabled=not session.busy)
+        _sync_button(self.record_btn,
+                     text=_t('RECORD_STOP') if recording else _t('RECORD_START'),
+                     enabled=not session.busy)
+        _sync_button(self.capture_btn, enabled=not self._capturing)
+        _sync_button(self.save_btn, enabled=session.last_screen is not None)
 
     def _poll(self):
         """Show live frames, status and the messages of the workers."""
@@ -3338,7 +3690,7 @@ class ScreenshotPanel:
             return
 
         self._capturing = True
-        self.capture_btn.configure(text=_t('CAPTURING_SCREENSHOT'), state=tk.DISABLED)
+        _sync_button(self.capture_btn, text=_t('CAPTURING_SCREENSHOT'), enabled=False)
         result = {}
 
         def capture_in_background():
@@ -3592,6 +3944,8 @@ class MainWindow:
         'en': 'LANG_ENGLISH',
         'it': 'LANG_ITALIAN',
     }
+    # Entries of the orientation combobox, in the order of DUAL_ORIENTATIONS
+    _ORIENTATION_LABELS = ('SPLIT_LEFT_RIGHT', 'SPLIT_TOP_BOTTOM')
 
     def __init__(self):
         if HAS_DND:
@@ -3599,16 +3953,29 @@ class MainWindow:
         else:
             self.root = tk.Tk()
         self.root.title(_t('APP_TITLE'))
-        self.root.geometry("1000x760")
+        self.root.geometry("1200x780")
+        self.root.minsize(1100, 640)
 
         self.device_manager = DeviceManager()
         self.current_device: Optional[NspireDevice] = None
+        # Copy/Move clipboard shared by the panes; survives their rebuilds
+        self.file_clipboard = FileClipboard()
+        # Last Copy/Move message written in the status bar (None: none shown)
+        self._clipboard_status: Optional[str] = None
+        self.file_clipboard.add_listener(self._on_clipboard_change)
         self.settings = Settings()
         # Screenshots, live view and recording: kept across panel rebuilds
         self.screen_session = ScreenSession(self.settings)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.devices: Dict[Tuple[int, int], DeviceInfo] = {}
         self._lang_codes = list(self._LANG_DISPLAY.keys())
+        # File panes: primary (left/top) and, in dual mode, secondary
+        self.file_browser: Optional[FileBrowser] = None
+        self.file_browser2: Optional[FileBrowser] = None
+        # What each pane showed last (kept across rebuilds): folder (None =
+        # never shown) and sort order
+        self._pane_paths: List[Optional[str]] = ['/', None]
+        self._pane_sorts: List[Tuple[str, bool]] = [('name', False), ('name', False)]
 
         self._create_ui()
         self._enumerate_devices()
@@ -3654,10 +4021,26 @@ class MainWindow:
         self.calc_info_frame = ttk.Frame(left_panel)
         self.calc_info_frame.pack(fill=tk.BOTH, expand=True, pady=5)
 
-        # Right panel
-        self.file_browser_frame = ttk.Frame(main_frame)
-        self.file_browser_frame.pack(side=tk.LEFT, fill=tk.BOTH,
-                                     expand=True, padx=5)
+        # Right panel: file system view options above the file browser(s)
+        right_panel = ttk.Frame(main_frame)
+        right_panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5)
+
+        self.file_view_frame = ttk.LabelFrame(right_panel, text=_t('FILE_VIEW'))
+        self.file_view_frame.pack(fill=tk.X, pady=(5, 0))
+        self.dual_check = _checkbutton(
+            self.file_view_frame, _t('DUAL_MODE'),
+            self.settings.get('dual_mode'), command=self._on_dual_toggle)
+        self.dual_check.pack(side=tk.LEFT, padx=(8, 12), pady=4)
+        self.orientation_combo = ttk.Combobox(
+            self.file_view_frame, state="readonly", width=22,
+            values=[_t(key) for key in self._ORIENTATION_LABELS])
+        self.orientation_combo.pack(side=tk.LEFT, padx=(0, 8), pady=4)
+        self.orientation_combo.current(
+            DUAL_ORIENTATIONS.index(self.settings.get('dual_orientation')))
+        self.orientation_combo.bind('<<ComboboxSelected>>', self._on_orientation_change)
+
+        self.file_browser_frame = ttk.Frame(right_panel)
+        self.file_browser_frame.pack(fill=tk.BOTH, expand=True)
 
         # Status bar
         self.status_bar = ttk.Label(self.root, text=_t('READY'),
@@ -3675,23 +4058,151 @@ class MainWindow:
         self._reload_gui()
 
     def _reload_gui(self):
-        current_path = '/'
-        if hasattr(self, 'file_browser') and self.file_browser:
-            current_path = self.file_browser.current_path
+        # Folders and sort order of the panes survive the rebuild
+        self._remember_panes()
 
         for widget in self.root.winfo_children():
             widget.destroy()
 
         self._create_ui()
-        # Keeps the device in use selected, without reopening it
+        # Keeps the device in use selected, without reopening it; the file
+        # panes are rebuilt (_update_ui) from the remembered state
         self._enumerate_devices()
+        # The Copy/Move message in the new language
+        self._clipboard_status = None
+        if not self.file_clipboard.is_empty:
+            self._clipboard_status = self._clipboard_message()
+            self._set_status(self._clipboard_status)
 
-        if (self._device_ui_alive()
-                and self.current_device and self.current_device.is_open):
-            self.file_browser.current_path = current_path
-            self.file_browser._set_path_entry(current_path)
-            self.file_browser._update_back_button()
-            self.file_browser.refresh()
+    def _remember_panes(self):
+        """Store folder and sort order of the panes before they are rebuilt
+        (also readable from panes that were destroyed already)."""
+        for index, browser in enumerate((self.file_browser, self.file_browser2)):
+            if browser is not None:
+                self._pane_paths[index] = browser.current_path
+                self._pane_sorts[index] = (browser.sort_column, browser.sort_reverse)
+
+    def _normal_status(self) -> str:
+        """The status bar text when nothing special is going on."""
+        dev = self.current_device
+        if dev is not None:
+            info = self.devices.get((dev.bus_number, dev.address))
+            if info is not None:
+                return self._connected_status(info)
+        return _t('READY')
+
+    def _clipboard_message(self) -> str:
+        clip = self.file_clipboard
+        return _t('STATUS_COPIED' if clip.operation == 'copy' else 'STATUS_CUT',
+                  count=len(clip.items))
+
+    def _on_clipboard_change(self):
+        """Keep the status bar in step with the Copy/Move clipboard."""
+        clip = self.file_clipboard
+        try:
+            shown = str(self.status_bar.cget('text'))
+        except tk.TclError:
+            return
+        ours = self._clipboard_status is not None and shown == self._clipboard_status
+        if clip.is_empty:
+            if ours:
+                self._set_status(self._normal_status())
+            self._clipboard_status = None
+        elif clip.last_change == 'set' or ours:
+            self._clipboard_status = self._clipboard_message()
+            self._set_status(self._clipboard_status)
+        # else: another message is shown now; it stays
+
+    def _set_status(self, text: str):
+        try:
+            self.status_bar.config(text=text)
+        except tk.TclError:
+            pass
+
+    def _save_setting(self, key: str, value):
+        try:
+            self.settings.set(key, value)
+            self.settings.save()
+        except (OSError, ValueError) as exc:
+            print(f"Could not save the {key} setting: {exc}")
+
+    def _on_dual_toggle(self):
+        self._save_setting('dual_mode', self.dual_check.instate(['selected']))
+        self._rebuild_file_browsers()
+
+    def _on_orientation_change(self, event=None):
+        idx = self.orientation_combo.current()
+        if 0 <= idx < len(DUAL_ORIENTATIONS):
+            self._save_setting('dual_orientation', DUAL_ORIENTATIONS[idx])
+            if self.settings.get('dual_mode'):
+                self._rebuild_file_browsers()
+
+    def _rebuild_file_browsers(self):
+        """Rebuild the file area (single or split view) without touching the
+        device connection."""
+        if self.current_device is None or not hasattr(self, 'calc_info'):
+            return
+        if not self._device_ui_alive():
+            return
+        self._build_file_browsers()
+
+    def _build_file_browsers(self):
+        """(Re)create the file pane(s) from the settings and the remembered
+        folders and sort orders."""
+        self._remember_panes()
+        for widget in self.file_browser_frame.winfo_children():
+            widget.destroy()
+        self.file_browser = self.file_browser2 = None
+
+        dual = self.settings.get('dual_mode')
+        vertical = self.settings.get('dual_orientation') == 'vertical'
+
+        def make(parent, index) -> FileBrowser:
+            column, reverse = self._pane_sorts[index]
+            path = self._pane_paths[index]
+            if path is None:    # second pane never shown: starts like the first
+                path = self._pane_paths[0]
+            return FileBrowser(
+                parent, self.device_manager, self.current_device,
+                on_storage_change=self.calc_info.refresh, initial_path=path,
+                sort_column=column, sort_reverse=reverse,
+                clipboard=self.file_clipboard,
+                # Side by side the panes are narrow: buttons on three rows
+                three_button_rows=dual and not vertical)
+
+        if not dual:
+            first = make(self.file_browser_frame, 0)
+            first.frame.pack(fill=tk.BOTH, expand=True)
+            panes = [first]
+        else:
+            self.paned = ttk.PanedWindow(
+                self.file_browser_frame,
+                orient=tk.VERTICAL if vertical else tk.HORIZONTAL)
+            self.paned.pack(fill=tk.BOTH, expand=True)
+            first = make(self.paned, 0)
+            second = make(self.paned, 1)
+            self.paned.add(first.frame, weight=1)
+            self.paned.add(second.frame, weight=1)
+            first.peer, second.peer = second, first
+            self.file_browser2 = second
+            panes = [first, second]
+            self._balance_panes(self.paned, vertical)
+        self.file_browser = first
+        for pane in panes:
+            pane.refresh(fallback=True)
+
+    @staticmethod
+    def _balance_panes(paned: ttk.PanedWindow, vertical: bool):
+        """Give both panes the same size once the window is laid out."""
+        def balance(event=None):
+            try:
+                size = paned.winfo_height() if vertical else paned.winfo_width()
+                if size > 100:
+                    paned.sashpos(0, size // 2)
+                    paned.unbind('<Configure>')
+            except tk.TclError:
+                pass
+        paned.bind('<Configure>', balance)
 
     def _enumerate_devices(self, select_index: Optional[int] = None,
                            force_reopen: bool = False):
@@ -3726,6 +4237,7 @@ class MainWindow:
                 # The calculator was unplugged: clear its panels
                 self.screen_session.set_device(None)
                 self.current_device = None
+                self.file_clipboard.clear()
                 self._update_ui()
             self.status_bar.config(text=_t('NO_DEVICES_FOUND'))
 
@@ -3756,6 +4268,7 @@ class MainWindow:
         if device is not self.current_device or force_reopen:
             # Stop the live view first: it would reopen the device
             self.screen_session.set_device(device)
+            self.file_clipboard.clear()     # paths of another calculator
         if self.current_device and (self.current_device is not device or force_reopen):
             self.current_device.close()
         self.current_device = device
@@ -3772,6 +4285,7 @@ class MainWindow:
             self.status_bar.config(text=_t('FAILED_OPEN_DEVICE'))
 
     def _update_ui(self):
+        self._remember_panes()
         for widget in self.calc_info_frame.winfo_children():
             widget.destroy()
         for widget in self.file_browser_frame.winfo_children():
@@ -3787,11 +4301,7 @@ class MainWindow:
         self.screenshot_panel = ScreenshotPanel(self.calc_info_frame, self.screen_session,
                                                 info_provider=lambda: calc_info.info)
         self.screenshot_panel.frame.pack(fill=tk.X, pady=(8, 0))
-        self.file_browser = FileBrowser(
-            self.file_browser_frame, self.device_manager, self.current_device,
-            on_storage_change=self.calc_info.refresh)
-        self.file_browser.frame.pack(fill=tk.BOTH, expand=True)
-        self.file_browser.refresh()
+        self._build_file_browsers()
 
     def _on_device_change(self, event_type: str, bus: int, addr: int):
         self.root.after(0, self._enumerate_devices)

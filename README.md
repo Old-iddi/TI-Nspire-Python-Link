@@ -52,10 +52,12 @@ Run the program from the source code with Python, following the guide below (**R
 - **Browse** the calculator filesystem with a path bar, back navigation, and refresh
 - **Upload** individual files or entire folders from your computer
 - **Download** selected items or folders to your computer
-- **Copy**, **move**, **rename**, and **delete** files and directories (copy, move and rename never overwrite an existing item; uploads ask before replacing files)
+- **Copy**, **move**, **rename**, and **delete** files and directories (copy, move and rename never overwrite an existing item; uploads ask before replacing files). **Copy** and **Move** (also in the right-click menu) put the selected items on a clipboard; open the destination folder and press **Paste** to copy or move them there. The keyboard shortcuts **Ctrl+C**, **Ctrl+X** (move) and **Ctrl+V** work on the file list that has the focus (**Cmd** on macOS); **Delete** or **Backspace** deletes the selected items (with the usual confirmation); in the path box all these keys keep their normal text meaning. Pasting a copy into a folder that already has files with the same names asks what to do: **Cancel**, **Keep both** (the new files get a number, folders are merged) or **Replace** (existing files are overwritten safely; a file and a folder with the same name are never overwritten, the copy is numbered). Items that were deleted or renamed after Copy/Move leave the clipboard by themselves. A copied selection can be pasted several times, in different folders; a moved one only once. Pasting a move into the folder the items come from does nothing but select them. Pasting a copy there asks first: files are copied as `name (1).ext` (then `(2)`, and so on) and folders are merged into themselves recursively. A folder cannot be pasted into itself or its subfolders
 - **Create new folders** on the calculator
 - **Multi-select operations** for batch work
 - **Automatic directory size calculation** in the file list
+- **Sorting**: click the **Name**, **Size** or **Modified** heading to sort by that column; click it again to reverse the order. An arrow (▲ ascending, ▼ descending) marks the sorted column. Folders always stay above the files, in both directions; names are compared ignoring upper and lower case, and the folders are reordered as their sizes are calculated
+- **Dual mode** (split file system view): in the **File system view** box above the file list, tick **Dual mode** to show two file panes, each with its own folder, path bar and buttons, and choose **Left / Right** or **Top / Bottom**. Drag files or folders from one pane to the other (or onto a folder of the other pane), or copy or move in one pane and paste in the other (the clipboard is shared by the two panes). After every change both panes are updated. Folders, sorting, orientation and dual mode are remembered (the last two between sessions)
 - **Modification date** column (see the note below)
 - **Backup** of the whole calculator to a `.zip` archive and **restore** from it (buttons in the calculator panel). The restore asks for confirmation, checks the free space first and replaces only the files with the same name, leaving everything else untouched. Both can be interrupted with the Stop button of the progress window: a stopped backup leaves no file on the computer, a stopped restore keeps the files already copied to the calculator (the file in transfer is always finished first). Only `.tns` files are saved: they are the only files the calculator accepts back. System files such as `NspireLogs.zip` are left out and listed at the end
 
@@ -292,15 +294,43 @@ ti-nspire-python-link/
 
 ## Development
 
-The test suites in `test/` are plain `unittest` scripts. The device and GUI suites need the calculator connected via USB and only touch the `/_devtest`, `/_devtest2`, `/_guitest` and `/_guitest2` folders on it:
+The test suites in `test/` are plain `unittest` scripts (no extra test framework needed).
+
+### Prerequisites
+- The virtual environment with the dependencies installed (see [Setup](#setup)); run the commands below from the project root with that environment active (or use `.venv/bin/python` instead of `python`)
+- **Device and GUI suites only:** a calculator connected via USB, **switched on, unlocked and on its home screen** (not in a document or a menu), with no other program using it (close the application, TI-Nspire software and other tools)
+- **Linux:** the udev rule from [Linux USB Permissions](#linux-usb-permissions), so no root is needed (`script/linux/69-ti-nspire-python-link.rules`)
+- **GUI suite only:** a graphical session (a display); it opens the real window. The offline suites also use a display for a few widget tests, which are skipped when there is none
+- Optional: `ffmpeg` (and `ffprobe`) for the recording tests; they are skipped when it is missing. The tests that record the microphone are skipped when the computer has no microphone
+
+### The suites
+
+| Suite | Calculator | What it covers |
+|---|---|---|
+| `test/test_protocol_offline.py` | no | USB packet layer and parsers of the calculator replies (the device-info bytes are a real capture whose calculator ID was replaced by a dummy one) |
+| `test/test_features_offline.py` | no | screenshots and image formats, settings, quick-save names, recording, backup archives, live view, clipboard, remote-control keys and keypads, file list sorting, copy/move clipboard and Paste button, numbered copy names, button hover and wrapping, and the saved file-view options |
+| `test/test_device_ops.py` | yes | every device operation of `NspireDevice` / `DeviceManager` (files, folders, copy, move, duplicate in place, rename, backup and restore, screenshots, live view, recording) |
+| `test/test_gui_ops.py` | yes | the real window driven like a user (dialogs replaced by fakes): file browser, sorting, dual mode, copy/move/paste clipboard, transfers, backup and restore, screenshot panel, options, remote control, language change. The Tk main loop runs in the main thread and the tests in a background thread |
+
 ```bash
-python test/test_protocol_offline.py   # no calculator needed
-python test/test_features_offline.py   # no calculator needed
+python test/test_protocol_offline.py
+python test/test_features_offline.py
 python test/test_device_ops.py
 python test/test_gui_ops.py            # opens the GUI
 ```
 
----
+The offline and device suites are normal `unittest` scripts, so a single test class or method can be run with the standard syntax, for example `python test/test_device_ops.py TestListDir.test_list_root` (add `-v` for the name of every test).
+
+The GUI suite accepts one or more name patterns and runs only the tests whose name (class or method) contains one of them:
+```bash
+python test/test_gui_ops.py Sorting DualMode      # only the sorting and dual-mode tests
+python test/test_gui_ops.py TestMoveSelected
+```
+
+### What the tests touch
+- On the calculator, the device and GUI suites only create and use the `/_devtest`, `/_devtest2`, `/_guitest` and `/_guitest2` folders, and delete them when they finish (also after a failure). Apart from that the tests only read from the calculator (the full-backup tests read all its files and write the archive on the computer, in a temporary folder) and press navigation keys on it (Home and the arrows): this is why it must be on the home screen. No document or file outside those folders is changed
+- On the computer the tests only write in temporary folders, which they remove. The settings are isolated: the GUI and offline suites set `TI_NSPIRE_LINK_CONFIG_DIR` to a temporary folder, so your real settings are never read or changed, and the quick-save folder is a temporary one, never your Pictures folder
+- The calculator OS upload test is always skipped: it would flash the OS of a real calculator
 
 ## Debugging
 

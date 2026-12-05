@@ -52,10 +52,12 @@ Avvia il programma dal codice sorgente con Python, seguendo la guida qui sotto (
 - **Esplorazione** del filesystem della calcolatrice con barra del percorso, navigazione indietro e aggiornamento
 - **Caricamento** di singoli file o intere cartelle dal computer
 - **Download** degli elementi o delle cartelle selezionate sul computer
-- **Copia**, **spostamento**, **rinomina** ed **eliminazione** di file e directory (copia, spostamento e rinomina non sovrascrivono mai un elemento esistente; il caricamento chiede conferma prima di sostituire dei file)
+- **Copia**, **spostamento**, **rinomina** ed **eliminazione** di file e directory (copia, spostamento e rinomina non sovrascrivono mai un elemento esistente; il caricamento chiede conferma prima di sostituire dei file). **Copia** e **Sposta** (anche nel menu del tasto destro) mettono gli elementi selezionati negli appunti; apri la cartella di destinazione e premi **Incolla** per copiarli o spostarli lì. Le scorciatoie da tastiera **Ctrl+C**, **Ctrl+X** (sposta) e **Ctrl+V** funzionano sull'elenco file che ha il focus (**Cmd** su macOS); **Canc** o **Backspace** elimina gli elementi selezionati (con la solita conferma); nella casella del percorso tutti questi tasti mantengono il loro significato normale di testo. Incollare una copia in una cartella che contiene già file con lo stesso nome chiede cosa fare: **Annulla**, **Mantieni entrambi** (i nuovi file ricevono un numero, le cartelle vengono unite) oppure **Sostituisci** (i file esistenti vengono sovrascritti in modo sicuro; un file e una cartella con lo stesso nome non vengono mai sovrascritti, la copia viene numerata). Gli elementi eliminati o rinominati dopo Copia/Sposta escono da soli dagli appunti. Una selezione copiata si può incollare più volte, in cartelle diverse; una spostata una volta sola. Incollare uno spostamento nella cartella da cui provengono gli elementi non fa nulla, ma li seleziona. Incollare una copia nella stessa cartella chiede prima conferma: i file vengono copiati come `nome (1).est` (poi `(2)` e così via) e le cartelle vengono unite a se stesse ricorsivamente. Una cartella non si può incollare in se stessa o nelle sue sottocartelle
 - **Creazione di nuove cartelle** sulla calcolatrice
 - **Operazioni con selezione multipla** per lavori in batch
 - **Calcolo automatico della dimensione delle directory** nell'elenco file
+- **Ordinamento**: clicca l'intestazione **Nome**, **Dimensione** o **Modificato** per ordinare per quella colonna; cliccala di nuovo per invertire l'ordine. Una freccia (▲ crescente, ▼ decrescente) indica la colonna ordinata. Le cartelle restano sempre sopra i file, in entrambe le direzioni; i nomi vengono confrontati senza distinguere maiuscole e minuscole, e le cartelle si riordinano man mano che ne viene calcolata la dimensione
+- **Modalità doppia** (vista file system divisa): nel riquadro **Vista file system** sopra l'elenco file, spunta **Modalità doppia** per mostrare due pannelli file, ognuno con la propria cartella, barra del percorso e pulsanti, e scegli **Sinistra / Destra** oppure **Sopra / Sotto**. Trascina file o cartelle da un pannello all'altro (o su una cartella dell'altro pannello), oppure copia o sposta in un pannello e incolla nell'altro (gli appunti sono condivisi tra i due pannelli). Dopo ogni modifica entrambi i pannelli vengono aggiornati. Cartelle, ordinamento, orientamento e modalità doppia vengono ricordati (gli ultimi due anche tra una sessione e l'altra)
 - Colonna con la **data di modifica** (vedi la nota più sotto)
 - **Backup** dell'intera calcolatrice in un archivio `.zip` e **ripristino** da esso (pulsanti nel pannello della calcolatrice). Il ripristino chiede conferma, controlla prima lo spazio libero e sostituisce solo i file con lo stesso nome, lasciando intatto tutto il resto. Entrambi si possono interrompere con il pulsante Interrompi della finestra di avanzamento: un backup interrotto non lascia nessun file sul computer, un ripristino interrotto lascia sulla calcolatrice i file già copiati (il file in trasferimento viene sempre completato). Vengono salvati solo i file `.tns`, gli unici che la calcolatrice accetta indietro. I file di sistema come `NspireLogs.zip` vengono esclusi ed elencati alla fine
 
@@ -292,13 +294,43 @@ ti-nspire-python-link/
 
 ## Sviluppo
 
-Le suite di test in `test/` sono semplici script `unittest`. Quelle di dispositivo e GUI richiedono la calcolatrice collegata via USB e usano solo le cartelle `/_devtest`, `/_devtest2`, `/_guitest` e `/_guitest2`:
+Le suite di test in `test/` sono semplici script `unittest` (non serve nessun framework di test aggiuntivo).
+
+### Prerequisiti
+- L'ambiente virtuale con le dipendenze installate (vedi [Installazione](#installazione)); esegui i comandi seguenti dalla cartella principale del progetto con quell'ambiente attivo (oppure usa `.venv/bin/python` al posto di `python`)
+- **Solo suite di dispositivo e GUI:** una calcolatrice collegata via USB, **accesa, sbloccata e nella schermata iniziale** (non dentro un documento o un menu), che nessun altro programma stia usando (chiudi l'applicazione, il software TI-Nspire e altri strumenti)
+- **Linux:** la regola udev descritta in [Permessi USB su Linux](#permessi-usb-su-linux), così non servono i privilegi di root (`script/linux/69-ti-nspire-python-link.rules`)
+- **Solo suite GUI:** una sessione grafica (uno schermo); apre la finestra vera. Anche le suite offline usano uno schermo per alcuni test sui widget, che vengono saltati se non c'è
+- Facoltativo: `ffmpeg` (e `ffprobe`) per i test di registrazione, saltati se manca. I test che registrano il microfono vengono saltati se il computer non ha un microfono
+
+### Le suite
+
+| Suite | Calcolatrice | Cosa verifica |
+|---|---|---|
+| `test/test_protocol_offline.py` | no | livello dei pacchetti USB e lettura delle risposte della calcolatrice (i byte delle informazioni sul dispositivo vengono da una vera acquisizione, con l'ID della calcolatrice sostituito da uno finto) |
+| `test/test_features_offline.py` | no | screenshot e formati immagine, impostazioni, nomi del salvataggio rapido, registrazione, archivi di backup, diretta, appunti, tasti e tastiere del telecomando, ordinamento dell'elenco file, appunti di copia/sposta e pulsante Incolla, nomi numerati delle copie, evidenziazione e a capo dei pulsanti, opzioni salvate della vista file |
+| `test/test_device_ops.py` | sì | ogni operazione di `NspireDevice` / `DeviceManager` (file, cartelle, copia, spostamento, duplicazione sul posto, rinomina, backup e ripristino, screenshot, diretta, registrazione) |
+| `test/test_gui_ops.py` | sì | la finestra vera usata come farebbe una persona (con finestre di dialogo sostituite da finte): esplora file, ordinamento, modalità doppia, appunti copia/sposta/incolla, trasferimenti, backup e ripristino, pannello screenshot, opzioni, telecomando, cambio lingua. Il ciclo principale di Tk gira nel thread principale e i test in un thread separato |
+
 ```bash
-python test/test_protocol_offline.py   # non serve la calcolatrice
-python test/test_features_offline.py   # non serve la calcolatrice
+python test/test_protocol_offline.py
+python test/test_features_offline.py
 python test/test_device_ops.py
 python test/test_gui_ops.py            # apre la GUI
 ```
+
+Le suite offline e di dispositivo sono normali script `unittest`: una singola classe o un singolo test si lancia con la sintassi standard, per esempio `python test/test_device_ops.py TestListDir.test_list_root` (aggiungi `-v` per vedere il nome di ogni test).
+
+La suite GUI accetta uno o più testi da cercare e lancia solo i test il cui nome (classe o metodo) ne contiene uno:
+```bash
+python test/test_gui_ops.py Sorting DualMode      # solo i test di ordinamento e modalità doppia
+python test/test_gui_ops.py TestMoveSelected
+```
+
+### Cosa toccano i test
+- Sulla calcolatrice, le suite di dispositivo e GUI creano e usano solo le cartelle `/_devtest`, `/_devtest2`, `/_guitest` e `/_guitest2`, e le eliminano alla fine (anche dopo un errore). A parte questo i test si limitano a leggere dalla calcolatrice (i test del backup completo leggono tutti i suoi file e scrivono l'archivio sul computer, in una cartella temporanea) e a premere tasti di navigazione (Home e frecce): per questo deve essere nella schermata iniziale. Nessun documento né file fuori da quelle cartelle viene modificato
+- Sul computer i test scrivono solo in cartelle temporanee, che poi rimuovono. Le impostazioni sono isolate: le suite GUI e offline impostano `TI_NSPIRE_LINK_CONFIG_DIR` su una cartella temporanea, quindi le tue impostazioni vere non vengono mai lette né modificate, e la cartella del salvataggio rapido è temporanea, mai la tua cartella Immagini
+- Il test di invio del sistema operativo alla calcolatrice viene sempre saltato: riscriverebbe il sistema operativo di una calcolatrice vera
 
 ---
 

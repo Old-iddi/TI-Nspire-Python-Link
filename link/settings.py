@@ -19,6 +19,7 @@ from .screenshot import (DEFAULT_JPEG_QUALITY, DEFAULT_PNG_COMPRESSION, FORMAT_J
                          IMAGE_FORMATS)
 
 RECORD_FORMATS = ('mp4', 'mkv')
+DUAL_ORIENTATIONS = ('horizontal', 'vertical')   # left/right, top/bottom
 MIC_VOLUME_MIN_DB = -40
 MIC_VOLUME_MAX_DB = 0
 
@@ -55,6 +56,9 @@ DEFAULTS: Dict[str, Any] = {
     'record_microphone': False,
     'microphone': '',           # '' = system default
     'microphone_volume_db': 0,  # 0 dB = unchanged (maximum); negative lowers it
+    # File system view
+    'dual_mode': False,                 # two file panes side by side
+    'dual_orientation': 'horizontal',   # 'horizontal' = left/right, 'vertical' = top/bottom
 }
 
 
@@ -83,6 +87,8 @@ def _validators():
         'record_microphone': is_bool,
         'microphone': is_str,
         'microphone_volume_db': int_range(MIC_VOLUME_MIN_DB, MIC_VOLUME_MAX_DB),
+        'dual_mode': is_bool,
+        'dual_orientation': one_of(DUAL_ORIENTATIONS),
     }
 
 
