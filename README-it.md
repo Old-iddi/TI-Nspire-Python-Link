@@ -437,6 +437,7 @@ termini della GNU General Public License v3.0 (GPL-3.0).
 ## Contributori
 
 - [Old-iddi](https://github.com/Old-iddi): supporto alle CX II / CX II CAS e funzione di screenshot
+- [lolgab](https://github.com/lolgab): app per Windows e build e release automatiche con GitHub Actions
 
 Codice e dati da altri progetti liberi, usati secondo le loro licenze (compatibili con la GPL-3.0):
 
