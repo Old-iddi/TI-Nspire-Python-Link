@@ -44,7 +44,7 @@ Se registri con il microfono, la prima volta macOS chiede il permesso.
 
 ### 3. Qualsiasi sistema con Python (Windows, macOS, Linux)
 
-Avvia il programma dal codice sorgente con Python, seguendo la guida qui sotto (**Requisiti**, **Installazione**, **Avvio dell'applicazione**). È anche il modo per usarlo su **Windows**, per cui non esiste ancora un'app già pronta.
+Avvia il programma dal codice sorgente con Python, seguendo la guida qui sotto (**Requisiti**, **Installazione**, **Avvio dell'applicazione**). È anche il modo per usarlo su **Windows**, per cui non esiste ancora un'app già pronta. Il modo più semplice per ottenere il programma è `TI-Nspire-Python-Link-python.zip` nella pagina delle Release: contiene solo i sorgenti, gli script di avvio, la regola udev e un README semplificato.
 
 ---
 
@@ -229,6 +229,8 @@ Le app già pronte si creano con un solo script, che capisce da solo se è esegu
 
 Tutto ciò che lo script scarica viene controllato con un hash SHA-256 scritto negli script, e i pacchetti Python vengono installati con `--require-hashes`: un file diverso da quello atteso viene rifiutato. I risultati finiscono in `dist/`; i file intermedi vanno in `build/` e vengono riutilizzati dalle build successive. Nessuna delle due cartelle è nel repository Git. L'accesso a internet serve solo alla prima build.
 
+Su entrambi i sistemi lo script crea sempre anche `dist/TI-Nspire-Python-Link-python.zip`: solo il programma (sorgenti, script di avvio, regola udev, un README semplificato e la guida alle librerie offline, in inglese e italiano), da usare con Python e un ambiente virtuale. Non è legato a un sistema operativo; le librerie offline non sono incluse, perché dipendono dal sistema operativo e dalla versione di Python.
+
 ### macOS
 
 Va creata su un Mac, da un clone del repository (il numero di versione viene preso dal commit di Git). Installa prima:
@@ -282,7 +284,8 @@ ti-nspire-python-link/
 │   ├── macos/                    Build per macOS (app universale)
 │   ├── macos.spec                File PyInstaller alternativo per macOS, non usato da build.sh
 │   ├── linux/                    Build per Linux (Docker, FFmpeg, AppImage, regola udev)
-│   └── linux.spec                File PyInstaller della build per Linux
+│   ├── linux.spec                File PyInstaller della build per Linux
+│   └── python/                   Pacchetto Python (zip) per l'esecuzione dai sorgenti, con i suoi README
 ├── offline/
 │   ├── README-OFFLINE.md         Guida in inglese
 │   ├── README-OFFLINE-it.md      Come scaricare e mantenere le librerie locali

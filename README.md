@@ -44,7 +44,7 @@ If you record with the microphone, macOS asks for permission the first time.
 
 ### 3. Any system with Python (Windows, macOS, Linux)
 
-Run the program from the source code with Python, following the guide below (**Requirements**, **Setup**, **Running the Application**). This is also the way to use it on **Windows**, for which there is no ready-made app yet.
+Run the program from the source code with Python, following the guide below (**Requirements**, **Setup**, **Running the Application**). This is also the way to use it on **Windows**, for which there is no ready-made app yet. The simplest way to get the program for this is `TI-Nspire-Python-Link-python.zip` on the Releases page: it contains only the sources, the launch scripts, the udev rule and a simplified README.
 
 ---
 
@@ -229,6 +229,8 @@ The ready-made apps are created by one script, which works out by itself whether
 
 Everything the script downloads is checked against a SHA-256 hash written in the scripts, and the Python packages are installed with `--require-hashes`: a file that is not exactly the expected one is refused. The results are put in `dist/`; the intermediate files go in `build/` and are reused by the next builds. Neither folder is stored in Git. The needed internet access is only for the first build.
 
+On both systems the script also always creates `dist/TI-Nspire-Python-Link-python.zip`: the program only (sources, launch scripts, udev rule, a simplified README and the offline libraries guide, in English and Italian), to run with Python and a virtual environment. It is not tied to an operating system; the offline libraries are not included, because they depend on the operating system and the Python version.
+
 ### macOS
 
 Build it on a Mac, from a clone of the repository (the version number is taken from the Git commit). Install first:
@@ -282,7 +284,8 @@ ti-nspire-python-link/
 │   ├── macos/                    macOS build (universal app)
 │   ├── macos.spec                Alternative PyInstaller file for macOS, not used by build.sh
 │   ├── linux/                    Linux build (Docker, FFmpeg, AppImage, udev rule)
-│   └── linux.spec                PyInstaller file of the Linux build
+│   ├── linux.spec                PyInstaller file of the Linux build
+│   └── python/                   Python package (zip) for running from source, with its READMEs
 ├── offline/
 │   ├── README-OFFLINE.md         Maintenance guide (English)
 │   ├── README-OFFLINE-it.md      Maintenance guide (Italian)

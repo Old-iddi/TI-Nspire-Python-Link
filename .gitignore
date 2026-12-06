@@ -46,3 +46,5 @@ no-git
 offline/libraries/*
 !offline/libraries/.gitkeep
 
+# Local notes (not tracked)
+GitHub-Actions.md

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build the standalone apps (macOS or Linux). The applications are only
-# created, never started.
+# created, never started. It also always creates the OS-neutral Python
+# package dist/TI-Nspire-Python-Link-python.zip (run from source with a venv).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -8,6 +9,10 @@ if [[ $# -ne 0 ]]; then
     echo "Usage: $0" >&2
     exit 2
 fi
+
+# OS-neutral package to run from source with Python and a venv. Created first,
+# so it exists even if the OS-specific build below fails.
+"${PYTHON:-python3}" script/python/package.py
 
 case "$(uname -s)" in
     Darwin)
