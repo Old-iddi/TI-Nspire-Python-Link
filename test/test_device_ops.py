@@ -1044,6 +1044,7 @@ class TestKeyPresses(unittest.TestCase):
 
     def tearDown(self):
         dev.send_key(keys.KEY_CODES['HOME'])
+        time.sleep(1.0)   # the calculator ignores the USB file service while it redraws
 
     def test_arrow_moves_the_selection(self):
         home = self.screen_after('HOME')
@@ -1078,6 +1079,128 @@ class TestKeyPresses(unittest.TestCase):
     def test_invalid_code_is_refused(self):
         with self.assertRaises(ValueError):
             dev.send_key(0x1000000)
+        self.assertTrue(dev.list_dir("/"))
+
+    @staticmethod
+    def highlighted_band(x=305):
+        """(first y, last y) of the blue selection bar in the Documents browser.
+
+        Read near the right edge: a tooltip of the pointer can cover x < 290.
+        """
+        screen = dev.capture_screen()
+        rows = []
+        for y in range(screen.height):
+            r, g, b = screen.rgb[(y * screen.width + x) * 3:][:3]
+            if b > 150 and r < 100:
+                rows.append(y)
+        return (rows[0], rows[-1]) if rows else None
+
+    def test_click_selects_the_row_under_the_pointer(self):
+        # Documents browser: the "Documents" row and the sandbox folder under it
+        # are always there; a click on a row selects it.  Pointer events found
+        # on a CX CAS, OS 4.5.3 (see Handle._send_pointer).
+        # From the Home screen: the browser shows a dialog for every document
+        # received or deleted, so the sandbox is made and removed from there.
+        self.screen_after('HOME')
+        try:
+            dev.create_dir(SANDBOX)
+        except NspireError:
+            pass  # exists
+        try:
+            self.screen_after('TWO', wait=1.5)    # Home screen: 2 = Documents
+            previous = None
+            for y in (78, 52, 78, 52):
+                # A key press hides the pointer (the first one, TWO, did): a user's
+                # first click happens in that state.  Up + down (or down + up)
+                # leaves the selected row where it was.
+                if previous is not None:
+                    first, second = ('UP', 'DOWN') if previous == 78 else ('DOWN', 'UP')
+                    dev.send_key(keys.KEY_CODES[first])
+                    time.sleep(0.2)
+                    dev.send_key(keys.KEY_CODES[second])
+                    time.sleep(0.3)
+                previous = y
+                dev.move_pointer(150, y)
+                time.sleep(0.05)
+                dev.click(150, y)
+                time.sleep(0.6)
+                band = self.highlighted_band()
+                self.assertIsNotNone(band, f"no selection after a click at y={y}")
+                self.assertLessEqual(band[0], y)
+                self.assertGreaterEqual(band[1], y)
+                self.assertLess(band[1] - band[0], 40)
+        finally:
+            self.screen_after('HOME')
+            try:
+                dev.delete_dir(SANDBOX, recursive=True)
+            except NspireError:
+                pass
+            self.assertTrue(dev.list_dir("/"))
+
+    def test_click_at_x_over_255_hits_the_right_column(self):
+        # Bug: x was sent as big-endian 32-bit, but the calculator reads a
+        # 16-bit little-endian integer at event[11:13], so x >= 256 acted as
+        # x - 256 ("Dimensione" header, x 280, sorted by "Nome").
+        # Documents browser: the sort indicator is a triangle in the header.
+        self.screen_after('HOME')
+        self.screen_after('TWO', wait=1.5)    # Home screen: 2 = Documents
+
+        def header():
+            screen = dev.capture_screen()
+            return [bytes(screen.rgb[(y * screen.width) * 3:(y * screen.width + 320) * 3])
+                    for y in range(22, 38)]
+
+        def dark(screen, x0, x1):
+            return sum(1 for x in range(x0, x1)
+                       if sum(screen.rgb[(30 * screen.width + x) * 3:][:3]) < 250)
+
+        def sorted_by():
+            screen = dev.capture_screen()
+            return 'name' if dark(screen, 180, 196) else (
+                'size' if dark(screen, 285, 305) else None)
+
+        original = header()
+        self.assertEqual(sorted_by(), 'name', "Documents browser sorted by name expected")
+        try:
+            for x in (280, 256, 300):
+                dev.move_pointer(x, 30)
+                time.sleep(0.05)
+                dev.click(x, 30)
+                time.sleep(1.0)
+                self.assertEqual(sorted_by(), 'size', f"click at x={x}")
+                dev.click(100, 30)    # no move: the pointer position is not needed
+                time.sleep(1.0)
+                self.assertEqual(sorted_by(), 'name', "click at x=100")
+                if header() != original:     # a second click on Nome toggles direction
+                    dev.click(100, 30)
+                    time.sleep(1.0)
+                self.assertEqual(header(), original, "original sort not restored")
+        finally:
+            self.screen_after('HOME')
+
+    def test_click_at_x_over_255_selects_the_row(self):
+        self.screen_after('HOME')
+        self.screen_after('TWO', wait=1.5)
+        try:
+            for y in (78, 52):
+                dev.move_pointer(290, y)
+                time.sleep(0.05)
+                dev.click(290, y)
+                time.sleep(0.6)
+                band = self.highlighted_band()
+                self.assertIsNotNone(band, f"no selection after a click at y={y}")
+                self.assertLessEqual(band[0], y)
+                self.assertGreaterEqual(band[1], y)
+                self.assertLess(band[1] - band[0], 40)
+        finally:
+            self.screen_after('HOME')
+
+    def test_pointer_outside_the_screen_is_refused(self):
+        for x, y in ((-1, 0), (320, 0), (0, 240), (0, -1), (1000, 1000)):
+            with self.assertRaises(ValueError):
+                dev.move_pointer(x, y)
+            with self.assertRaises(ValueError):
+                dev.click(x, y)
         self.assertTrue(dev.list_dir("/"))
 
 

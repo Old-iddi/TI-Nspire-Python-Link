@@ -16,7 +16,8 @@ completed on a TI-Nspire CX CAS with OS 4.5.3:
   ctrl / shift keys alone) leave the calculator's ctrl or shift state on,
   so they are never sent: clear is 0x00E300.
 No code was found for the scratchpad key, help (ctrl+trig) and capture
-(ctrl+.).  CLICK and MOUSE_CONTEXT_MENU had no visible effect.
+(ctrl+.).  CLICK and MOUSE_CONTEXT_MENU had no visible effect as keys: a click
+at a point of the screen is a pointer event (protocol.Handle.click), not a key.
 """
 from typing import Dict, Optional
 

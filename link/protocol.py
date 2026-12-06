@@ -68,6 +68,12 @@ SERVICE_DEVICE_INFO = 0x4020
 SERVICE_SCREENSHOT = 0x4024
 SERVICE_DIRECTORY_LIST = 0x4060
 SERVICE_KEYPRESSES = 0x4042
+# Pointer event types (byte 3 of the event, see Handle._send_pointer)
+POINTER_MOVE = 0x01
+POINTER_DOWN = 0x02
+POINTER_UP = 0x04
+SCREEN_WIDTH, SCREEN_HEIGHT = 320, 240
+POINTER_EVENT_DELAY = 0.02   # seconds between pointer events that belong together
 SCREENSHOT_HEADER = struct.Struct('>BI4xHHBB')
 
 # Directory commands
@@ -866,6 +872,27 @@ class Handle:
         except ValueError as error:
             raise ProtocolError(str(error)) from error
 
+    def _send_event(self, event: bytes):
+        """Send one 25-byte input event on the key press service (0x4042).
+
+        - Packet 1: 01 00 00 80
+        - Packet 2: 00 + the event
+        The calculator only acknowledges the packets: there is no reply.
+        One service session carries ONE event: further events in the same
+        session are ignored (found by experiment on a CX CAS, OS 4.5.3).
+        """
+        if len(event) != 25:
+            raise ValueError("An input event is 25 bytes long")
+        self._initialize()
+        if self.connected:
+            self._service_disconnect()
+        self._service_connect(SERVICE_KEYPRESSES)
+        try:
+            self._data_write(b'\x01\x00\x00\x80')
+            self._data_write(b'\x00' + event)
+        finally:
+            self._service_disconnect()
+
     def send_key(self, code: int):
         """Press a key on the calculator, as if pressed on its keypad.
 
@@ -880,21 +907,63 @@ class Handle:
         """
         if not 0 <= code <= 0xFFFFFF:
             raise ValueError(f"Invalid key code: {code:#x}")
-        self._initialize()
-        if self.connected:
-            self._service_disconnect()
-        self._service_connect(SERVICE_KEYPRESSES)
-        try:
-            self._data_write(b'\x01\x00\x00\x80')
-            event = bytearray(25)
-            event[3] = 0x08
-            event[4] = 0x02
-            event[5] = (code >> 16) & 0xFF
-            event[7] = (code >> 8) & 0xFF
-            event[23] = code & 0xFF
-            self._data_write(b'\x00' + bytes(event))
-        finally:
-            self._service_disconnect()
+        event = bytearray(25)
+        event[3] = 0x08
+        event[4] = 0x02
+        event[5] = (code >> 16) & 0xFF
+        event[7] = (code >> 8) & 0xFF
+        event[23] = code & 0xFF
+        self._send_event(bytes(event))
+
+    def _send_pointer(self, kind: int, x: int, y: int):
+        """Send one touchpad pointer event at a point of the calculator screen.
+
+        Same service and packets as send_key (the 25-byte event of packet 2):
+        - [3] = event type, a bitmask: POINTER_MOVE (0x01) shows the pointer
+          at the point, POINTER_DOWN (0x02) presses the OK / click button,
+          POINTER_UP (0x04) releases it
+        - [4] = 0x01
+        - [11:13] = x and [15:17] = y, 16-bit little-endian screen pixels
+          (x 0-319, y 0-239, as in a screenshot)
+        Found by experiment on a TI-Nspire CX CAS (OS 4.5.3).  x is a 16-bit
+        little-endian integer: the earlier assumption of big-endian 32-bit
+        fields at [8:12] and [12:16] only looked right below 256, where the
+        low byte lands in the same place (x >= 256 was read as x - 256).
+        The events go in separate service sessions (see _send_event).
+        """
+        if kind not in (POINTER_MOVE, POINTER_DOWN, POINTER_UP):
+            raise ValueError(f"Invalid pointer event: {kind:#x}")
+        if not 0 <= x < SCREEN_WIDTH or not 0 <= y < SCREEN_HEIGHT:
+            raise ValueError(f"Point outside the screen: ({x}, {y})")
+        event = bytearray(25)
+        event[3] = kind
+        event[4] = 0x01
+        event[11:13] = struct.pack('<H', x)
+        event[15:17] = struct.pack('<H', y)
+        self._send_event(bytes(event))
+
+    def move_pointer(self, x: int, y: int):
+        """Move the touchpad pointer to a point of the calculator screen.
+
+        The pointer appears there (a key press hides it again).  Does not click.
+        """
+        self._send_pointer(POINTER_MOVE, x, y)
+
+    def click(self, x: int, y: int):
+        """Press and release OK (the click button) at a point of the screen.
+
+        Does NOT move the pointer first: the click lands where the pointer
+        event says, but call move_pointer to show the pointer there.  An UP
+        alone does not click: DOWN then UP does, and the effect (e.g.
+        selecting a file in the Documents browser) appears after the UP.
+        Each event goes in its own service session.  On a CX CAS (OS 4.5.3) no
+        delay between them was needed; POINTER_EVENT_DELAY is a safety margin.
+        """
+        if not 0 <= x < SCREEN_WIDTH or not 0 <= y < SCREEN_HEIGHT:
+            raise ValueError(f"Point outside the screen: ({x}, {y})")
+        self._send_pointer(POINTER_DOWN, x, y)
+        time.sleep(POINTER_EVENT_DELAY)
+        self._send_pointer(POINTER_UP, x, y)
 
     @staticmethod
     def _parse_dir_entry(buffer: bytes) -> Optional[FileInfo]:

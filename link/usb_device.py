@@ -260,6 +260,27 @@ class NspireDevice:
         except Exception as e:
             raise NspireError(f"Key press failed: {e}")
 
+    def move_pointer(self, x: int, y: int):
+        """Move the touchpad pointer to a point of the screen (x 0-319, y 0-239)."""
+        try:
+            with self._lock:
+                self._get_handle().move_pointer(x, y)
+        except (NoDeviceError, NspireError, ValueError):
+            raise
+        except Exception as e:
+            raise NspireError(f"Pointer move failed: {e}")
+
+    def click(self, x: int, y: int):
+        """Click (press and release OK) at a point of the screen, without
+        moving the pointer first (x 0-319, y 0-239)."""
+        try:
+            with self._lock:
+                self._get_handle().click(x, y)
+        except (NoDeviceError, NspireError, ValueError):
+            raise
+        except Exception as e:
+            raise NspireError(f"Click failed: {e}")
+
     def list_dir(self, path: str) -> List[Dict]:
         """List directory contents"""
         path = _normalize_path(path)

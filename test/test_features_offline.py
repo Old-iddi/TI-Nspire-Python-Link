@@ -636,6 +636,88 @@ class TestKeyPresses(unittest.TestCase):
         self.assertEqual(sent, [0, 1, 9])
         sender.stop()
 
+    def test_pointer_packets(self):
+        # Pointer events found by experiment on a CX CAS (OS 4.5.3):
+        # x and y are 16-bit little-endian at event[11:13] and [15:17]
+        from link import protocol
+        handle = self.handle()
+        handle.move_pointer(280, 239)
+        self.assertEqual(len(handle.sent), 2)
+        (sid1, first), (sid2, second) = handle.sent
+        self.assertEqual((sid1, sid2), (0x4042, 0x4042))
+        self.assertEqual(first, bytes.fromhex('01000080'))
+        expected = bytearray(26)
+        expected[4], expected[5] = 0x01, 0x01
+        expected[12], expected[13] = 0x18, 0x01      # x = 280 = 0x0118
+        expected[16] = 239
+        self.assertEqual(second, bytes(expected))
+        self.assertEqual(second[9:12], b'\0\0\0')   # event[8:11]: nothing
+        self.assertFalse(handle.connected)
+
+    def test_click_is_down_up_without_a_move(self):
+        handle = self.handle()
+        handle.click(280, 60)
+        events = [data for sid, data in handle.sent if data[0] == 0 and len(data) == 26]
+        self.assertEqual(len(handle.sent), 4)          # 2 packets for each event
+        self.assertEqual([e[4] for e in events], [0x02, 0x04])
+        for e in events:
+            self.assertEqual(e[5], 0x01)
+            self.assertEqual(int.from_bytes(e[12:14], 'little'), 280)
+            self.assertEqual(int.from_bytes(e[16:18], 'little'), 60)
+
+    def test_pointer_range_is_checked(self):
+        for x, y in ((-1, 0), (320, 0), (0, 240), (0, -1)):
+            handle = self.handle()
+            with self.assertRaises(ValueError):
+                handle.click(x, y)
+            with self.assertRaises(ValueError):
+                handle.move_pointer(x, y)
+            self.assertEqual(handle.sent, [])
+        with self.assertRaises(ValueError):
+            self.handle()._send_pointer(0x08, 1, 1)
+        handle = self.handle()
+        handle.click(319, 239)
+        handle.move_pointer(0, 0)
+        self.assertEqual(len(handle.sent), 6)
+
+    def test_sender_orders_keys_and_taps(self):
+        log = []
+        sender = KeySender(lambda code: log.append(('key', code)),
+                           lambda x, y: log.append(('tap', x, y)))
+        sender.press(1)
+        sender.tap(10, 20)
+        sender.press(2)
+        sender.tap(30, 40)
+        deadline = time.monotonic() + 5
+        while len(log) < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(log, [('key', 1), ('tap', 10, 20), ('key', 2), ('tap', 30, 40)])
+        self.assertEqual(sender.sent, 4)
+        sender.stop()
+
+    def test_failed_tap_drops_the_rest(self):
+        log = []
+        gate = threading.Event()
+
+        def tap(x, y):
+            gate.wait(5)
+            raise RuntimeError("unplugged")
+        sender = KeySender(log.append, tap)
+        sender.tap(1, 2)
+        sender.press(5)
+        sender.tap(3, 4)
+        gate.set()
+        time.sleep(0.3)
+        self.assertEqual(log, [])
+        self.assertEqual(sender.take_errors(), ["unplugged"])
+        self.assertEqual(sender.pending, 0)
+        sender.stop()
+
+    def test_tap_needs_a_tap_function(self):
+        sender = KeySender(lambda code: None)
+        with self.assertRaises(RuntimeError):
+            sender.tap(1, 1)
+
     def test_stop_discards_pending_keys(self):
         sent = []
         gate = threading.Event()
@@ -938,6 +1020,58 @@ class TestButtonHover(unittest.TestCase):
             self.assertTrue(b.instate(['active']), b.cget('text'))
         self.assertTrue(panel.save_btn.instate(['disabled']))  # nothing captured yet
         panel._destroyed = True
+
+    def test_remote_screen_click_taps_the_point(self):
+        session = gui.ScreenSession(settings_mod.Settings(os.path.join(self.tmp, 's.json')))
+        taps = []
+        remote = gui.RemoteControlWindow(self.root, session)
+        session.device = mock.Mock(is_open=True)   # after the window: no live view
+        session.device.move_pointer = lambda x, y: taps.append(('move', x, y))
+        session.device.click = lambda x, y: taps.append(('click', x, y))
+        try:
+            self.root.update()
+            # no frame shown yet: the click is ignored
+            remote.screen.event_generate('<Button-1>', x=200, y=100)
+            self.root.update()
+            time.sleep(0.1)
+            self.assertEqual(taps, [])
+            remote._photo = gui.tk.PhotoImage(master=remote.win, width=640, height=480)
+            remote.screen.event_generate('<Button-1>', x=200, y=100)
+            # the status is read right away: a real key typed on the display may follow
+            remote.screen.event_generate('<Button-1>', x=639, y=479)
+            status = remote.status.cget('text')
+            self.root.update()
+            deadline = time.monotonic() + 5
+            while len(taps) < 4 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(taps, [('move', 100, 50), ('click', 100, 50),
+                                    ('move', 319, 239), ('click', 319, 239)])
+            self.assertEqual(status, gui._t('REMOTE_TAPPED', x=319, y=239))
+            # a smaller image is centred in the label: the margin is outside it
+            taps.clear()
+            remote._photo = gui.tk.PhotoImage(master=remote.win, width=200, height=100)
+            left, top = (remote.screen.winfo_width() - 200) // 2, \
+                (remote.screen.winfo_height() - 100) // 2
+            remote.screen.event_generate('<Button-1>', x=5, y=5)
+            remote.screen.event_generate('<Button-1>', x=left + 20, y=top + 10)
+            self.root.update()
+            deadline = time.monotonic() + 5
+            while len(taps) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.1)
+            self.assertEqual(taps, [('move', 10, 5), ('click', 10, 5)])
+            # device closed: nothing is queued
+            taps.clear()
+            session.device.is_open = False
+            remote.screen.event_generate('<Button-1>', x=left + 20, y=top + 10)
+            status = remote.status.cget('text')
+            self.root.update()
+            time.sleep(0.1)
+            self.assertEqual(taps, [])
+            self.assertEqual(status, gui._t('REMOTE_NOT_CONNECTED'))
+        finally:
+            remote._destroyed = True
+            remote.sender.stop()
 
     def test_remote_window_keeps_hover_while_polling(self):
         session = gui.ScreenSession(settings_mod.Settings(os.path.join(self.tmp, 's.json')))

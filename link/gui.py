@@ -17,6 +17,7 @@ from . import clipboard
 from .live_view import LiveView
 from . import keys as nspire_keys
 from . import keypads as nspire_keypads
+from .protocol import POINTER_EVENT_DELAY
 from .remote import KeySender
 from .recorder import FfmpegMissing, Recorder, RecorderError, ffmpeg_path, list_microphones
 from .screenshot import IMAGE_EXTENSIONS, Screen, has_jpeg_support
@@ -3218,9 +3219,10 @@ class RemoteControlWindow:
     """Remote control: live screen plus a virtual keypad.
 
     Keys clicked on the keypad or typed on the computer keyboard are
-    pressed on the calculator (USB service 0x4042).  The calculator only
-    knows keys, not positions: clicking the screen image cannot touch a
-    point of the calculator screen.
+    pressed on the calculator (USB service 0x4042).  A left click on the
+    screen image moves the calculator's touchpad pointer to that point and
+    clicks there (pointer events on the same service: move_pointer, then
+    click, see Handle).
     """
 
     SCALE = 2          # the 320×240 screen shown at 640×480
@@ -3237,7 +3239,7 @@ class RemoteControlWindow:
         self.ctrl = False
         self.caps = False
         self.model = ''
-        self.sender = KeySender(self._send)
+        self.sender = KeySender(self._send, self._send_tap)
         self.started_live = False
 
         self.win = tk.Toplevel(parent)
@@ -3262,8 +3264,8 @@ class RemoteControlWindow:
         self.screen = tk.Label(screen_box, bg='#202020', fg='#dddddd', borderwidth=0,
                                text=_t('REMOTE_WAITING'), takefocus=0)
         self.screen.pack(fill=tk.BOTH, expand=True)
-        # The calculator has no pointer position: a click only gives focus
-        self.screen.bind('<Button-1>', lambda e: self.win.focus_set())
+        # A left click taps the point of the calculator screen
+        self.screen.bind('<Button-1>', self._on_screen_click)
         # Same screenshot and recording buttons as the main window
         buttons = ttk.Frame(left)
         buttons.pack(anchor=tk.W, pady=(6, 0))
@@ -3434,6 +3436,37 @@ class RemoteControlWindow:
             return
         self.sender.press(code)
         self._set_status(_t('REMOTE_PRESSED', name=label))
+
+    def _on_screen_click(self, event):
+        """Left click on the screen image: tap that point of the calculator."""
+        self.win.focus_set()
+        photo = self._photo
+        if photo is None:
+            return
+        device = self.session.device
+        if device is None or not device.is_open:
+            self._set_status(_t('REMOTE_NOT_CONNECTED'), error=True)
+            return
+        # The image is centred in the label
+        left = (self.screen.winfo_width() - photo.width()) // 2
+        top = (self.screen.winfo_height() - photo.height()) // 2
+        px, py = event.x - left, event.y - top
+        if not (0 <= px < photo.width() and 0 <= py < photo.height()):
+            return    # on the margin around the image
+        x = max(0, min(px // self.SCALE, 319))
+        y = max(0, min(py // self.SCALE, 239))
+        self.sender.tap(x, y)
+        self._set_status(_t('REMOTE_TAPPED', x=x, y=y))
+
+    def _send_tap(self, x: int, y: int):
+        """Worker thread: move the pointer to the point (so it is seen there),
+        then click it, on the device in use."""
+        device = self.session.device
+        if device is None:
+            raise NoDeviceError(_t('REMOTE_NOT_CONNECTED'))
+        device.move_pointer(x, y)
+        time.sleep(POINTER_EVENT_DELAY)
+        device.click(x, y)
 
     def _send(self, code: int):
         """Worker thread: press the key on the device in use."""
