@@ -374,6 +374,19 @@ python test/test_gui_ops.py Sorting DualMode      # only the sorting and dual-mo
 python test/test_gui_ops.py TestMoveSelected
 ```
 
+### Without a calculator: the simulator
+
+The device and GUI suites can also run against a simulated calculator, `test/simulator.py`, so that they work without a calculator (this is how GitHub Actions runs them). Set `TI_NSPIRE_SIMULATOR` to the model to simulate, `cx` (TI-Nspire CX CAS) or `cx2` (CX II CAS):
+```bash
+TI_NSPIRE_SIMULATOR=cx python test/test_device_ops.py
+TI_NSPIRE_SIMULATOR=cx2 python test/test_gui_ops.py
+```
+On a Linux computer without a graphical session, run the GUI suite with `xvfb-run -a -s "-screen 0 1920x1080x24"` in front.
+
+The simulator takes the place of libusb, under pyusb: the application code runs unchanged, down to the USB packets. It simulates the USB link (NavNet packets with their acknowledgements on the CX, NNSE frames on the CX II), the device information, screenshots, key presses and pointer events, and a calculator file system that behaves as a real one does (names that ignore upper and lower case, only `.tns` files, at most 10 nested folders, native copy limited to 32 KiB, `NspireLogs.zip` that never answers). The screen is a simple menu whose selected row follows the arrow keys.
+
+The simulator answers as the code expects, so it finds regressions but cannot prove that a real calculator agrees: run the suites on a real calculator too before a release. The three tests that click in the calculator's Documents browser are skipped with the simulator; a test that only runs with the simulator checks that key presses and pointer events reach the calculator as sent. The CX II link layer follows libnspire and has never been compared with a real CX II.
+
 ### What the tests touch
 - On the calculator, the device and GUI suites only create and use the `/_devtest`, `/_devtest2`, `/_guitest` and `/_guitest2` folders, and delete them when they finish (also after a failure). Apart from that the tests only read from the calculator (the full-backup tests read all its files and write the archive on the computer, in a temporary folder) and press navigation keys on it (Home and the arrows): this is why it must be on the home screen. No document or file outside those folders is changed
 - On the computer the tests only write in temporary folders, which they remove. The settings are isolated: the GUI and offline suites set `TI_NSPIRE_LINK_CONFIG_DIR` to a temporary folder, so your real settings are never read or changed, and the quick-save folder is a temporary one, never your Pictures folder

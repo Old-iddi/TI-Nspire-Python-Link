@@ -9,6 +9,8 @@ access through root.after().
 
 Run with the calculator connected via USB:
     python test/test_gui_ops.py
+or against the simulated calculator of test/simulator.py ("cx" or "cx2"):
+    TI_NSPIRE_SIMULATOR=cx python test/test_gui_ops.py
 """
 import gc
 import os
@@ -26,6 +28,9 @@ if os.getenv("LINK_DEBUG"):
                         format="%(relativeCreated)8.0f %(message)s")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import simulator
+SIMULATOR = simulator.install_from_env()
 
 # Keep the user's real settings untouched: use a throw-away config folder
 CONFIG_DIR = tempfile.mkdtemp(prefix="tinspire-guitest-")
@@ -707,11 +712,13 @@ class TestSizeCalculation(GuiTest):
         self.dev.write_file(f"{SANDBOX}/inner/a.tns", b"a" * 1200)
         self.goto(SANDBOX)
         iid = self.tree_item("[inner]")
+        size = lambda: ui(lambda: self.browser().file_list.set(iid, 'size'))
+        # Opening the folder calculates the sizes too: let that finish first,
+        # or its result could be taken for the one asked here
+        wait_until(lambda: size() == "1.2 KB", 60, "automatic dir size calculation")
+        ui(lambda: self.browser().file_list.set(iid, 'size', "-"))
         ui(lambda: self.browser()._calculate_dir_sizes())
-        wait_until(lambda: ui(lambda: self.browser().file_list.set(iid, 'size'))
-                   not in ("-", "…", "Calculating…"), 60, "dir size calculation")
-        self.assertEqual(ui(lambda: self.browser().file_list.set(iid, 'size')),
-                         "1.2 KB")
+        wait_until(lambda: size() == "1.2 KB", 60, "dir size calculation")
 
 
 class TestCopySelected(GuiTest):
@@ -1295,6 +1302,9 @@ class TestDualMode(GuiTest):
         wait_pane(self.left)
         if on:
             wait_pane(self.right)
+        # The new layout is drawn by Tk's idle tasks: on a slow machine (CI)
+        # the panes are not mapped yet
+        ui(app.root.update_idletasks)
 
     def set_orientation(self, index):
         def do():
@@ -1305,6 +1315,7 @@ class TestDualMode(GuiTest):
         wait_pane(self.left)
         if ui(lambda: app.file_browser2 is not None):
             wait_pane(self.right)
+        ui(app.root.update_idletasks)
 
     def select(self, get_browser, *display_names):
         def do():
@@ -2944,6 +2955,9 @@ class ScreenTest(GuiTest):
         ui(panel.capture)
         wait_until(lambda: (session.last_screen is not before and not panel._capturing)
                    or len(box.errors) + len(box.warnings) > n, 30, "screenshot capture")
+        # last_screen is set at the start of the Tk callback that then copies
+        # and saves the capture: wait for the end of that callback too
+        ui(lambda: None)
         return panel
 
     def status(self):
@@ -3134,7 +3148,9 @@ class TestLiveViewAndRecordingGui(ScreenTest):
         self.assertEqual(sorted(s["codec_type"] for s in info["streams"]),
                          ["audio", "video"])
 
-    @unittest.skipUnless(recorder_mod.ffmpeg_path(), "ffmpeg not installed")
+    # ffmpeg names the missing microphone only when an audio system runs
+    @unittest.skipUnless(recorder_mod.ffmpeg_path() and recorder_mod.list_microphones(),
+                         "ffmpeg not installed or no audio system")
     def test_missing_microphone_is_reported(self):
         app.settings.update({"record_microphone": True, "microphone": "no.such.mic"})
         fdialog.save_filename = os.path.join(self.tmp, "x.mp4")
@@ -3167,6 +3183,7 @@ class TestLiveViewAndRecordingGui(ScreenTest):
             self.assertTrue(app.screen_session.recording)
             switch_language('en')
             self.assertTrue(app.screen_session.recording)
+            time.sleep(2)   # the language changes alone can take less than 1 s
         finally:
             n = len(box.infos)
             ui(lambda: app.screenshot_panel.record_btn.invoke())

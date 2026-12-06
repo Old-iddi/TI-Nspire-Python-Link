@@ -5,6 +5,8 @@ calculator and verifies the result.
 
 Run with the calculator connected via USB:
     python test/test_device_ops.py
+or against the simulated calculator of test/simulator.py ("cx" or "cx2"):
+    TI_NSPIRE_SIMULATOR=cx python test/test_device_ops.py
 """
 import os
 import shutil
@@ -17,6 +19,9 @@ import unittest
 import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import simulator
+SIMULATOR = simulator.install_from_env()
 
 import threading
 from link.usb_device import DeviceManager, NspireDevice, NspireError, NotFoundError
@@ -35,6 +40,9 @@ def setUpModule():
     dm = DeviceManager()
     devices = dm.enumerate_devices()
     if not devices:
+        if SIMULATOR:
+            # Skipping everything would pass without testing anything (in CI)
+            raise RuntimeError("The simulated calculator was not found")
         raise unittest.SkipTest("No calculator connected")
     dev = dm.get_device(devices[0].bus_number, devices[0].address)
     if dev is None or not dev.open():
@@ -1095,6 +1103,7 @@ class TestKeyPresses(unittest.TestCase):
                 rows.append(y)
         return (rows[0], rows[-1]) if rows else None
 
+    @unittest.skipIf(SIMULATOR, "needs the Documents browser of a real calculator")
     def test_click_selects_the_row_under_the_pointer(self):
         # Documents browser: the "Documents" row and the sandbox folder under it
         # are always there; a click on a row selects it.  Pointer events found
@@ -1137,6 +1146,7 @@ class TestKeyPresses(unittest.TestCase):
                 pass
             self.assertTrue(dev.list_dir("/"))
 
+    @unittest.skipIf(SIMULATOR, "needs the Documents browser of a real calculator")
     def test_click_at_x_over_255_hits_the_right_column(self):
         # Bug: x was sent as big-endian 32-bit, but the calculator reads a
         # 16-bit little-endian integer at event[11:13], so x >= 256 acted as
@@ -1178,6 +1188,7 @@ class TestKeyPresses(unittest.TestCase):
         finally:
             self.screen_after('HOME')
 
+    @unittest.skipIf(SIMULATOR, "needs the Documents browser of a real calculator")
     def test_click_at_x_over_255_selects_the_row(self):
         self.screen_after('HOME')
         self.screen_after('TWO', wait=1.5)
@@ -1194,6 +1205,18 @@ class TestKeyPresses(unittest.TestCase):
                 self.assertLess(band[1] - band[0], 40)
         finally:
             self.screen_after('HOME')
+
+    @unittest.skipUnless(SIMULATOR, "checks what the simulated calculator received")
+    def test_events_reach_the_calculator_as_sent(self):
+        # The simulator decodes the events as found on a CX CAS (OS 4.5.3):
+        # this catches encoding regressions such as x >= 256 sent big-endian
+        del SIMULATOR.events[:]
+        dev.send_key(keys.KEY_CODES['TWO'])
+        dev.move_pointer(290, 78)
+        dev.click(300, 239)
+        self.assertEqual(SIMULATOR.events, [('key', keys.KEY_CODES['TWO']),
+                                            ('move', 290, 78),
+                                            ('down', 300, 239), ('up', 300, 239)])
 
     def test_pointer_outside_the_screen_is_refused(self):
         for x, y in ((-1, 0), (320, 0), (0, 240), (0, -1), (1000, 1000)):

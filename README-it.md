@@ -374,6 +374,19 @@ python test/test_gui_ops.py Sorting DualMode      # solo i test di ordinamento e
 python test/test_gui_ops.py TestMoveSelected
 ```
 
+### Senza calcolatrice: il simulatore
+
+Le suite di dispositivo e GUI possono girare anche con una calcolatrice simulata, `test/simulator.py`, così funzionano senza calcolatrice (è così che le esegue GitHub Actions). Imposta `TI_NSPIRE_SIMULATOR` con il modello da simulare, `cx` (TI-Nspire CX CAS) o `cx2` (CX II CAS):
+```bash
+TI_NSPIRE_SIMULATOR=cx python test/test_device_ops.py
+TI_NSPIRE_SIMULATOR=cx2 python test/test_gui_ops.py
+```
+Su un computer Linux senza sessione grafica, lancia la suite GUI preceduta da `xvfb-run -a -s "-screen 0 1920x1080x24"`.
+
+Il simulatore prende il posto di libusb, sotto pyusb: il codice dell'applicazione gira senza modifiche, fino ai pacchetti USB. Simula il collegamento USB (pacchetti NavNet con le loro conferme sulla CX, frame NNSE sulla CX II), le informazioni sul dispositivo, gli screenshot, i tasti premuti e gli eventi del puntatore, e un file system che si comporta come quello di una calcolatrice vera (nomi che non distinguono maiuscole e minuscole, solo file `.tns`, al massimo 10 cartelle annidate, copia nativa limitata a 32 KiB, `NspireLogs.zip` che non risponde mai). Lo schermo è un semplice menu la cui riga selezionata segue i tasti freccia.
+
+Il simulatore risponde come il codice si aspetta, quindi trova le regressioni ma non può dimostrare che una calcolatrice vera sia d'accordo: prima di una release esegui le suite anche con una calcolatrice vera. I tre test che fanno clic nell'esplora documenti della calcolatrice vengono saltati con il simulatore; un test che gira solo con il simulatore verifica che tasti ed eventi del puntatore arrivino alla calcolatrice come sono stati inviati. Il livello di collegamento della CX II segue libnspire e non è mai stato confrontato con una CX II vera.
+
 ### Cosa toccano i test
 - Sulla calcolatrice, le suite di dispositivo e GUI creano e usano solo le cartelle `/_devtest`, `/_devtest2`, `/_guitest` e `/_guitest2`, e le eliminano alla fine (anche dopo un errore). A parte questo i test si limitano a leggere dalla calcolatrice (i test del backup completo leggono tutti i suoi file e scrivono l'archivio sul computer, in una cartella temporanea) e a premere tasti di navigazione (Home e frecce): per questo deve essere nella schermata iniziale. Nessun documento né file fuori da quelle cartelle viene modificato
 - Sul computer i test scrivono solo in cartelle temporanee, che poi rimuovono. Le impostazioni sono isolate: le suite GUI e offline impostano `TI_NSPIRE_LINK_CONFIG_DIR` su una cartella temporanea, quindi le tue impostazioni vere non vengono mai lette né modificate, e la cartella del salvataggio rapido è temporanea, mai la tua cartella Immagini
