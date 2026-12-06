@@ -10,7 +10,7 @@ A further advantage of writing the application in **Python** is that it can run 
 
 ## Ways to run the application
 
-You can use TI-Nspire Python Link in three ways. The ready-made apps (1 and 2) need no Python and nothing else to install: Python, the libraries and ffmpeg (for recording) are already inside. Download them from the [Releases page](https://github.com/depaolaluigi123/TI-Nspire-Python-Link/releases).
+You can use TI-Nspire Python Link in four ways. The ready-made apps (1, 2 and 3) need no Python and nothing else to install: Python, the libraries and ffmpeg (for recording) are already inside. Download them from the [Releases page](https://github.com/depaolaluigi123/TI-Nspire-Python-Link/releases).
 
 ### 1. Linux: AppImage or archive
 
@@ -33,7 +33,7 @@ Requirements: a 64-bit (x86_64) desktop Linux, with glibc 2.30 or newer for the 
 
 ### 2. macOS: app
 
-Download the `.zip`, unzip it and move **TI-Nspire Python Link.app** to Applications. It runs on Intel Macs (macOS 10.14 or later) and on Apple Silicon (macOS 11 or later), and includes everything, ffmpeg too. No USB permissions need to be set up.
+Download `TI-Nspire-Python-Link-macos.zip`, unzip it and move **TI-Nspire Python Link.app** to Applications. It runs on Intel Macs (macOS 10.14 or later) and on Apple Silicon (macOS 11 or later), and includes everything, ffmpeg too. No USB permissions need to be set up.
 
 The app is not signed with an Apple Developer certificate (it only has a local signature and is not notarized), so macOS blocks it the first time. To open it anyway, do one of these:
 - Control-click the app, choose **Open** and confirm;
@@ -42,9 +42,25 @@ The app is not signed with an Apple Developer certificate (it only has a local s
 
 If you record with the microphone, macOS asks for permission the first time.
 
-### 3. Any system with Python (Windows, macOS, Linux)
+### 3. Windows: app
 
-Run the program from the source code with Python, following the guide below (**Requirements**, **Setup**, **Running the Application**). This is also the way to use it on **Windows**, for which there is no ready-made app yet. The simplest way to get the program for this is `TI-Nspire-Python-Link-python.zip` on the Releases page: it contains only the sources, the launch scripts, the udev rule and a simplified README.
+Download `TI-Nspire-Python-Link-windows-x86_64.zip`, extract it and start `TI-Nspire-Python-Link.exe` inside the `TI-Nspire-Python-Link` folder. Keep the whole folder together: the program needs the `_internal` folder next to it. It runs on 64-bit Windows 10 and 11 and includes everything, ffmpeg too.
+
+The app is not signed, so Windows SmartScreen may warn the first time: choose **More info**, then **Run anyway**.
+
+The only thing to set up, once per computer, is the **WinUSB driver** for the calculator, which libusb needs:
+1. connect the calculator and switch it on;
+2. download [Zadig](https://zadig.akeo.ie) and start it;
+3. choose **Options → List All Devices** and select the calculator ("TI-Nspire" or similar);
+4. choose **WinUSB** as the target driver and press **Install Driver** (or **Replace Driver**).
+
+The TI-Nspire software from Texas Instruments uses its own driver: after the change it no longer sees the calculator. To go back, open Device Manager, right-click the calculator, choose **Uninstall device**, tick **Delete the driver software for this device** and replug the calculator.
+
+The Windows app is the newest of the three: if something does not work, please open an issue.
+
+### 4. Any system with Python (Windows, macOS, Linux)
+
+Run the program from the source code with Python, following the guide below (**Requirements**, **Setup**, **Running the Application**). The simplest way to get the program for this is `TI-Nspire-Python-Link-python.zip` on the Releases page: it contains only the sources, the launch scripts, the udev rule and a simplified README.
 
 ---
 
@@ -115,7 +131,7 @@ All models use Texas Instruments vendor ID `0x0451`.
 
 ## Requirements
 
-> This section and the next ones up to **Running the Application** describe way 3 (running from source with Python). The ready-made Linux and macOS apps do not need any of it.
+> This section and the next ones up to **Running the Application** describe way 4 (running from source with Python). The ready-made Linux, macOS and Windows apps do not need any of it.
 
 - **Python** 3.7 or newer
 - **libusb** (system library for USB access)
@@ -221,7 +237,7 @@ python main.py
 
 ## Building the standalone apps
 
-The ready-made apps are created by one script, which works out by itself whether it runs on macOS or on Linux (a Mac app can only be built on a Mac, a Linux app on Linux). The script only builds the apps; it does not start them:
+The ready-made apps are created by one script, which works out by itself whether it runs on macOS, Linux or Windows (each app can only be built on its own system). The script only builds the apps; it does not start them:
 
 ```bash
 ./script/build.sh
@@ -229,11 +245,11 @@ The ready-made apps are created by one script, which works out by itself whether
 
 Everything the script downloads is checked against a SHA-256 hash written in the scripts, and the Python packages are installed with `--require-hashes`: a file that is not exactly the expected one is refused. The results are put in `dist/`; the intermediate files go in `build/` and are reused by the next builds. Neither folder is stored in Git. The needed internet access is only for the first build.
 
-On both systems the script also always creates `dist/TI-Nspire-Python-Link-python.zip`: the program only (sources, launch scripts, udev rule, a simplified README and the offline libraries guide, in English and Italian), to run with Python and a virtual environment. It is not tied to an operating system; the offline libraries are not included, because they depend on the operating system and the Python version.
+On every system the script also always creates `dist/TI-Nspire-Python-Link-python.zip`: the program only (sources, launch scripts, udev rule, a simplified README and the offline libraries guide, in English and Italian), to run with Python and a virtual environment. It is not tied to an operating system; the offline libraries are not included, because they depend on the operating system and the Python version.
 
 ### macOS
 
-Build it on a Mac, from a clone of the repository (the version number is taken from the Git commit). Install first:
+Build it on a Mac, from a clone of the repository (the version number is taken from the Git tags, see [Automatic builds and releases](#automatic-builds-and-releases-github-actions)). Install first:
 1. the **Xcode Command Line Tools**: `xcode-select --install`
 2. **Homebrew** ([brew.sh](https://brew.sh)) and then `brew install tcl-tk@8`. The Tcl/Tk 8.6 headers are needed to compile drag and drop for Apple Silicon; if they are installed elsewhere, set the `TK86_INCLUDE` variable to their folder.
 
@@ -267,6 +283,17 @@ The first build downloads the container images (about 1 GB each) and compiles a 
 
 The build is made for the architecture of the computer that runs it; only x86_64 has been tested. The packing is done by PyInstaller; the AppImage is the official AppImage runtime (a pinned download) followed by a SquashFS image of the application.
 
+### Windows
+
+The build runs in an **MSYS2** shell, which provides the compiler for libusb and FFmpeg; the application itself is packed by PyInstaller with the normal Windows Python. Install first:
+1. **Python 3.11** for Windows from [python.org](https://www.python.org/downloads/windows/) (with the `py` launcher);
+2. **MSYS2** ([msys2.org](https://www.msys2.org)); then, in the **MSYS2 UCRT64** shell:
+   ```bash
+   pacman -S --needed make diffutils tar xz bzip2 curl git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
+   ```
+
+Then, from the root of the project in the same shell, run `./script/build.sh` (or only the Windows part with `bash script/windows/build.sh`). Set the `PYTHON` variable if Python 3.11 is not reachable as `py -3.11`, for example `PYTHON=/c/Python311/python.exe`. The first build downloads and compiles libusb and a small FFmpeg with only what the recorder uses (microphone through DirectShow); the next builds reuse them (`build/windows/libusb/` and `build/windows/ffmpeg/`). Both are linked so that they need only Windows' own libraries. You get `dist/windows/TI-Nspire-Python-Link-windows-x86_64.zip`, which contains the `TI-Nspire-Python-Link` folder with the application (the unpacked application stays in `build/windows/dist/`).
+
 ---
 
 ## Project structure
@@ -280,12 +307,15 @@ ti-nspire-python-link/
 │   ├── icon.png                  Application icon, for every system
 │   └── make_icon.py              Script that draws the icon
 ├── script/
-│   ├── build.sh                  Builds the standalone apps (macOS or Linux)
+│   ├── build.sh                  Builds the standalone apps (macOS, Linux or Windows)
 │   ├── macos/                    macOS build (universal app)
 │   ├── macos.spec                Alternative PyInstaller file for macOS, not used by build.sh
 │   ├── linux/                    Linux build (Docker, FFmpeg, AppImage, udev rule)
 │   ├── linux.spec                PyInstaller file of the Linux build
+│   ├── windows/                  Windows build (MSYS2: libusb, FFmpeg)
+│   ├── windows.spec              PyInstaller file of the Windows build
 │   └── python/                   Python package (zip) for running from source, with its READMEs
+├── .github/workflows/build.yml   Builds every app in GitHub Actions, releases them on tags
 ├── offline/
 │   ├── README-OFFLINE.md         Maintenance guide (English)
 │   ├── README-OFFLINE-it.md      Maintenance guide (Italian)
@@ -387,6 +417,8 @@ This will show:
 | Clipboard copy not available | `pip install -r requirements.txt`; on Wayland without X11 support install `wl-clipboard` |
 | The Linux AppImage does not start ("Cannot mount AppImage") | Install FUSE (`fuse3`, or `libfuse2` on older systems), or start it with `APPIMAGE_EXTRACT_AND_RUN=1 ./TI-Nspire-Python-Link-linux-x86_64.AppImage` |
 | macOS says the app cannot be opened or is damaged | The app is not signed with a developer certificate: see the first-start steps in [macOS: app](#2-macos-app) |
+| No devices found on Windows | Install the WinUSB driver for the calculator with Zadig: see [Windows: app](#3-windows-app) |
+| Windows protected your PC (SmartScreen) | The app is not signed: choose **More info**, then **Run anyway** |
 
 
 ---

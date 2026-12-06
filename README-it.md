@@ -10,7 +10,7 @@ Un ulteriore vantaggio dello sviluppo dell'applicazione in **Python** è la poss
 
 ## Modi per usare l'applicazione
 
-Puoi usare TI-Nspire Python Link in tre modi. Le app già pronte (1 e 2) non richiedono Python né altro da installare: Python, le librerie e ffmpeg (per registrare) sono già dentro. Scaricale dalla [pagina delle Release](https://github.com/depaolaluigi123/TI-Nspire-Python-Link/releases).
+Puoi usare TI-Nspire Python Link in quattro modi. Le app già pronte (1, 2 e 3) non richiedono Python né altro da installare: Python, le librerie e ffmpeg (per registrare) sono già dentro. Scaricale dalla [pagina delle Release](https://github.com/depaolaluigi123/TI-Nspire-Python-Link/releases).
 
 ### 1. Linux: AppImage o archivio
 
@@ -33,7 +33,7 @@ Requisiti: un Linux desktop a 64 bit (x86_64), con glibc 2.30 o successiva per l
 
 ### 2. macOS: app
 
-Scarica il file `.zip`, decomprimilo e sposta **TI-Nspire Python Link.app** in Applicazioni. Funziona sui Mac Intel (macOS 10.14 o successivo) e su Apple Silicon (macOS 11 o successivo) e include tutto, anche ffmpeg. Non serve configurare nessun permesso USB.
+Scarica `TI-Nspire-Python-Link-macos.zip`, decomprimilo e sposta **TI-Nspire Python Link.app** in Applicazioni. Funziona sui Mac Intel (macOS 10.14 o successivo) e su Apple Silicon (macOS 11 o successivo) e include tutto, anche ffmpeg. Non serve configurare nessun permesso USB.
 
 L'app non è firmata con un certificato Apple Developer (ha solo una firma locale e non è notarizzata), quindi la prima volta macOS la blocca. Per aprirla comunque, fai una di queste cose:
 - clicca sull'app tenendo premuto Ctrl, scegli **Apri** e conferma;
@@ -42,9 +42,25 @@ L'app non è firmata con un certificato Apple Developer (ha solo una firma local
 
 Se registri con il microfono, la prima volta macOS chiede il permesso.
 
-### 3. Qualsiasi sistema con Python (Windows, macOS, Linux)
+### 3. Windows: app
 
-Avvia il programma dal codice sorgente con Python, seguendo la guida qui sotto (**Requisiti**, **Installazione**, **Avvio dell'applicazione**). È anche il modo per usarlo su **Windows**, per cui non esiste ancora un'app già pronta. Il modo più semplice per ottenere il programma è `TI-Nspire-Python-Link-python.zip` nella pagina delle Release: contiene solo i sorgenti, gli script di avvio, la regola udev e un README semplificato.
+Scarica `TI-Nspire-Python-Link-windows-x86_64.zip`, estrailo e avvia `TI-Nspire-Python-Link.exe` nella cartella `TI-Nspire-Python-Link`. Tieni la cartella intera: il programma ha bisogno della cartella `_internal` accanto a sé. Funziona su Windows 10 e 11 a 64 bit e include tutto, anche ffmpeg.
+
+L'app non è firmata, quindi la prima volta Windows SmartScreen può mostrare un avviso: scegli **Ulteriori informazioni** e poi **Esegui comunque**.
+
+L'unica cosa da configurare, una volta per computer, è il **driver WinUSB** per la calcolatrice, che serve a libusb:
+1. collega la calcolatrice e accendila;
+2. scarica [Zadig](https://zadig.akeo.ie) e avvialo;
+3. scegli **Options → List All Devices** e seleziona la calcolatrice ("TI-Nspire" o simile);
+4. scegli **WinUSB** come driver di destinazione e premi **Install Driver** (oppure **Replace Driver**).
+
+Il software TI-Nspire di Texas Instruments usa un suo driver: dopo la modifica non vede più la calcolatrice. Per tornare indietro apri Gestione dispositivi, fai clic destro sulla calcolatrice, scegli **Disinstalla dispositivo**, spunta **Elimina il software del driver per questo dispositivo** e ricollega la calcolatrice.
+
+L'app per Windows è la più recente delle tre: se qualcosa non funziona, apri una issue.
+
+### 4. Qualsiasi sistema con Python (Windows, macOS, Linux)
+
+Avvia il programma dal codice sorgente con Python, seguendo la guida qui sotto (**Requisiti**, **Installazione**, **Avvio dell'applicazione**). Il modo più semplice per ottenere il programma è `TI-Nspire-Python-Link-python.zip` nella pagina delle Release: contiene solo i sorgenti, gli script di avvio, la regola udev e un README semplificato.
 
 ---
 
@@ -115,7 +131,7 @@ Tutti i modelli utilizzano il vendor ID Texas Instruments `0x0451`.
 
 ## Requisiti
 
-> Questa sezione e le successive fino a **Avvio dell'applicazione** descrivono il modo 3 (esecuzione dal sorgente con Python). Le app già pronte per Linux e macOS non ne hanno bisogno.
+> Questa sezione e le successive fino a **Avvio dell'applicazione** descrivono il modo 4 (esecuzione dal sorgente con Python). Le app già pronte per Linux, macOS e Windows non ne hanno bisogno.
 
 - **Python** 3.7 o versione successiva
 - **libusb** (libreria di sistema per l'accesso USB)
@@ -221,7 +237,7 @@ python main.py
 
 ## Creare le app standalone
 
-Le app già pronte si creano con un solo script, che capisce da solo se è eseguito su macOS o su Linux (un'app per Mac si può creare solo su un Mac, una per Linux solo su Linux). Lo script crea solo le app, non le avvia:
+Le app già pronte si creano con un solo script, che capisce da solo se è eseguito su macOS, Linux o Windows (ogni app si può creare solo sul proprio sistema). Lo script crea solo le app, non le avvia:
 
 ```bash
 ./script/build.sh
@@ -229,11 +245,11 @@ Le app già pronte si creano con un solo script, che capisce da solo se è esegu
 
 Tutto ciò che lo script scarica viene controllato con un hash SHA-256 scritto negli script, e i pacchetti Python vengono installati con `--require-hashes`: un file diverso da quello atteso viene rifiutato. I risultati finiscono in `dist/`; i file intermedi vanno in `build/` e vengono riutilizzati dalle build successive. Nessuna delle due cartelle è nel repository Git. L'accesso a internet serve solo alla prima build.
 
-Su entrambi i sistemi lo script crea sempre anche `dist/TI-Nspire-Python-Link-python.zip`: solo il programma (sorgenti, script di avvio, regola udev, un README semplificato e la guida alle librerie offline, in inglese e italiano), da usare con Python e un ambiente virtuale. Non è legato a un sistema operativo; le librerie offline non sono incluse, perché dipendono dal sistema operativo e dalla versione di Python.
+Su tutti i sistemi lo script crea sempre anche `dist/TI-Nspire-Python-Link-python.zip`: solo il programma (sorgenti, script di avvio, regola udev, un README semplificato e la guida alle librerie offline, in inglese e italiano), da usare con Python e un ambiente virtuale. Non è legato a un sistema operativo; le librerie offline non sono incluse, perché dipendono dal sistema operativo e dalla versione di Python.
 
 ### macOS
 
-Va creata su un Mac, da un clone del repository (il numero di versione viene preso dal commit di Git). Installa prima:
+Va creata su un Mac, da un clone del repository (il numero di versione viene preso dai tag di Git, vedi [Build e release automatiche](#build-e-release-automatiche-github-actions)). Installa prima:
 1. gli **Xcode Command Line Tools**: `xcode-select --install`
 2. **Homebrew** ([brew.sh](https://brew.sh)) e poi `brew install tcl-tk@8`. Gli header di Tcl/Tk 8.6 servono per compilare il drag and drop per Apple Silicon; se sono installati altrove, imposta la variabile `TK86_INCLUDE` con la loro cartella.
 
@@ -267,6 +283,17 @@ La prima build scarica le immagini dei container (circa 1 GB ciascuna) e compila
 
 La build è fatta per l'architettura del computer che la esegue; è stata provata solo x86_64. Il confezionamento lo fa PyInstaller; l'AppImage è il runtime ufficiale AppImage (un download con hash fissato) seguito da un'immagine SquashFS dell'applicazione.
 
+### Windows
+
+La build gira in una shell **MSYS2**, che fornisce il compilatore per libusb e FFmpeg; l'applicazione vera e propria viene confezionata da PyInstaller con il normale Python per Windows. Installa prima:
+1. **Python 3.11** per Windows da [python.org](https://www.python.org/downloads/windows/) (con il launcher `py`);
+2. **MSYS2** ([msys2.org](https://www.msys2.org)); poi, nella shell **MSYS2 UCRT64**:
+   ```bash
+   pacman -S --needed make diffutils tar xz bzip2 curl git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
+   ```
+
+Poi, dalla cartella principale del progetto e nella stessa shell, esegui `./script/build.sh` (oppure solo la parte per Windows con `bash script/windows/build.sh`). Imposta la variabile `PYTHON` se Python 3.11 non si raggiunge come `py -3.11`, per esempio `PYTHON=/c/Python311/python.exe`. La prima build scarica e compila libusb e un piccolo FFmpeg con solo ciò che serve al registratore (microfono tramite DirectShow); le build successive li riutilizzano (`build/windows/libusb/` e `build/windows/ffmpeg/`). Entrambi sono collegati in modo da richiedere solo le librerie di Windows. Ottieni `dist/windows/TI-Nspire-Python-Link-windows-x86_64.zip`, che contiene la cartella `TI-Nspire-Python-Link` con l'applicazione (l'applicazione estratta resta in `build/windows/dist/`).
+
 ---
 
 ## Struttura del progetto
@@ -280,12 +307,15 @@ ti-nspire-python-link/
 │   ├── icon.png                  Icona dell'applicazione, per tutti i sistemi
 │   └── make_icon.py              Script che disegna l'icona
 ├── script/
-│   ├── build.sh                  Crea le app standalone (macOS o Linux)
+│   ├── build.sh                  Crea le app standalone (macOS, Linux o Windows)
 │   ├── macos/                    Build per macOS (app universale)
 │   ├── macos.spec                File PyInstaller alternativo per macOS, non usato da build.sh
 │   ├── linux/                    Build per Linux (Docker, FFmpeg, AppImage, regola udev)
 │   ├── linux.spec                File PyInstaller della build per Linux
+│   ├── windows/                  Build per Windows (MSYS2: libusb, FFmpeg)
+│   ├── windows.spec              File PyInstaller della build per Windows
 │   └── python/                   Pacchetto Python (zip) per l'esecuzione dai sorgenti, con i suoi README
+├── .github/workflows/build.yml   Crea tutte le app in GitHub Actions, le pubblica con i tag
 ├── offline/
 │   ├── README-OFFLINE.md         Guida in inglese
 │   ├── README-OFFLINE-it.md      Come scaricare e mantenere le librerie locali
@@ -389,6 +419,8 @@ Verranno mostrati:
 | Copia negli appunti non disponibile | `pip install -r requirements.txt`; su Wayland senza supporto X11 installa `wl-clipboard` |
 | L'AppImage per Linux non si avvia ("Cannot mount AppImage") | Installa FUSE (`fuse3`, oppure `libfuse2` sui sistemi più vecchi), oppure avviala con `APPIMAGE_EXTRACT_AND_RUN=1 ./TI-Nspire-Python-Link-linux-x86_64.AppImage` |
 | macOS dice che l'app non può essere aperta o è danneggiata | L'app non è firmata con un certificato sviluppatore: vedi i passaggi del primo avvio in [macOS: app](#2-macos-app) |
+| Nessun dispositivo trovato su Windows | Installa il driver WinUSB per la calcolatrice con Zadig: vedi [Windows: app](#3-windows-app) |
+| Windows ha protetto il PC (SmartScreen) | L'app non è firmata: scegli **Ulteriori informazioni**, poi **Esegui comunque** |
 
 
 ---

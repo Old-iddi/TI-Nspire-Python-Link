@@ -1,0 +1,165 @@
+# Build the standalone apps for Linux, macOS and Windows, plus the OS-neutral
+# Python package. Pushing a tag also publishes them as a GitHub release.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.profile }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [standard, old_distros, manylinux2014]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The app version comes from the Git tags (script/macos/bundle_version.py).
+          fetch-depth: 0
+
+      # ffmpeg, the AppImage runtime and (manylinux2014 only) the shared
+      # CPython and OpenSSL are reused by the build scripts when present.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            build/linux-${{ matrix.profile }}/ffmpeg/ffmpeg
+            build/linux-${{ matrix.profile }}/ffmpeg/LICENSE
+            build/linux-${{ matrix.profile }}/openssl/prefix
+            build/linux-${{ matrix.profile }}/python/prefix
+            build/linux-${{ matrix.profile }}/appimage/runtime-*
+          key: linux-${{ matrix.profile }}-${{ hashFiles('script/linux/build.sh', 'script/linux/container*.sh', 'script/linux/ffmpeg.sh', 'script/linux/appimage.sh') }}
+
+      - name: Build
+        run: bash script/linux/build.sh ${{ matrix.profile }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.profile }}
+          path: dist/linux-${{ matrix.profile }}/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS (universal) and Python package
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The app version comes from the Git tags (script/macos/bundle_version.py).
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install the Tcl/Tk 8.6 headers
+        run: |
+          brew install tcl-tk@8
+          header="$(find "$(brew --prefix tcl-tk@8)/include" -name tkMacOSXInt.h | head -n 1)"
+          if [[ -z "$header" ]]; then
+              echo "tkMacOSXInt.h not found in tcl-tk@8." >&2
+              exit 1
+          fi
+          echo "TK86_INCLUDE=$(dirname "$header")" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          bash script/build.sh
+          # Release assets cannot contain spaces.
+          mv "dist/TI-Nspire Python Link.zip" dist/TI-Nspire-Python-Link-macos.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist/TI-Nspire-Python-Link-macos.zip
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python
+          path: dist/TI-Nspire-Python-Link-python.zip
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The app version comes from the Git tags (script/macos/bundle_version.py).
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        id: python
+        with:
+          python-version: '3.11'
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            make diffutils tar xz bzip2 curl git
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
+
+      # libusb and ffmpeg are reused by script/windows/native.sh when present.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            build/windows/libusb/libusb-1.0.dll
+            build/windows/libusb/LICENSE
+            build/windows/ffmpeg/ffmpeg.exe
+            build/windows/ffmpeg/LICENSE
+          key: windows-ucrt64-${{ hashFiles('script/windows/native.sh') }}
+
+      - name: Build
+        shell: msys2 {0}
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
+        run: PYTHON="$(cygpath -u "$PYTHON_PATH")" bash script/windows/build.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/windows/*
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: release
+        run: sha256sum -- * > SHA256SUMS.txt
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+              gh release create "$TAG" --title "$TAG" --generate-notes --verify-tag
+          fi
+          gh release upload "$TAG" release/* --clobber
